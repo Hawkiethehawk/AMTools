@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$DataPath,
     [string]$OutputPath = ''
@@ -16,7 +16,10 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
 }
 
 $data = Get-Content -Raw -LiteralPath $DataPath -Encoding UTF8 | ConvertFrom-Json
+$layoutContract = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\references\chart-layout-contract.json') -Encoding UTF8 | ConvertFrom-Json
 $rows = @($data.categoryCountries.rows)
+. (Join-Path $PSScriptRoot 'report-category-names.ps1')
+foreach ($reportCategory in $rows) { $reportCategory.name = Get-ReportCategoryName ([string]$reportCategory.name) }
 if ($rows.Count -ne 7) { throw "categoryCountries.rows must contain 7 rows, got $($rows.Count)" }
 
 $palette = @{
@@ -82,7 +85,9 @@ $rowPitch = 66.0
 $rowStartY = 336.0
 $barHeight = 44.0
 $nameCenterX = 110.0
-$legendCenterX = 745.0
+$legendCenterX = [double]$layoutContract.categoryCountries.legendCenterX
+$legendGap = [double]$layoutContract.spacing.minimumElementGap
+$legendAvailableWidth = [double]$layoutContract.categoryCountries.noteDividerWidth
 $otherColor = '#e4e7ec'
 
 $sb = [System.Text.StringBuilder]::new()
@@ -98,10 +103,15 @@ $sb = [System.Text.StringBuilder]::new()
 # Legend (centered).
 $itemWidths = @()
 foreach ($code in $legendCodes) {
-    $w = 46.0 + ([double]$code.Length * 8.0)
+    # The label begins 28px after the marker; reserve a full 24px per glyph
+    # because the whiteboard renderer may substitute a wider bold font.
+    $w = 28.0 + ([double]$code.Length * 24.0)
     $itemWidths += $w
 }
-$totalLegendWidth = ($itemWidths | Measure-Object -Sum).Sum
+$totalLegendWidth = ($itemWidths | Measure-Object -Sum).Sum + ([math]::Max(0, $legendCodes.Count - 1) * $legendGap)
+if ($totalLegendWidth -gt $legendAvailableWidth) {
+    throw "Country legend does not fit the available width with the required spacing: $($legendCodes.Count) items"
+}
 $legendLeft = $legendCenterX - ($totalLegendWidth / 2)
 $legendY = 227.589
 $cursor = $legendLeft
@@ -110,7 +120,7 @@ for ($i = 0; $i -lt $legendCodes.Count; $i++) {
     $color = $palette[$code]
     if ($null -eq $color) { $color = '#94a3b8' }
     [void]$sb.Append((New-LegendItem $cursor $legendY $code $color))
-    $cursor += $itemWidths[$i]
+    $cursor += $itemWidths[$i] + $legendGap
 }
 
 # Row boundaries and stacked bars.
@@ -174,11 +184,15 @@ for ($i = 0; $i -lt $rows.Count; $i++) {
 
 # Note.
 [void]$sb.Append('<g id="note-divider" transform="translate(0, 853.9652)"><path fill="none" stroke="#d9e1ea" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" d="M 0 0 L 1491 0"/></g>')
-[void]$sb.Append((New-TextNode 0 872 ([string]$data.categoryCountries.note) '#475467' 'start' 'normal'))
+# Reserve the full glyph height and the whiteboard importer's baseline normalization offset.
+[void]$sb.Append((New-TextNode 0 924 ([string]$data.categoryCountries.note) '#475467' 'start' 'normal'))
 
 [void]$sb.Append('</g></svg>')
 
 $parent = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-[System.IO.File]::WriteAllText($OutputPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($false))
+. (Join-Path $PSScriptRoot 'fit-chart-labels.ps1')
+[xml]$svg = $sb.ToString()
+Set-FittedCategoryLabels $svg @($rows | ForEach-Object { [string]$_.name })
+[System.IO.File]::WriteAllText($OutputPath, $svg.OuterXml, [System.Text.UTF8Encoding]::new($false))
 Write-Output "CATEGORY_COUNTRIES_CHART: $OutputPath"

@@ -23,14 +23,11 @@ from openpyxl.utils import get_column_letter
 
 
 CHUNK_ROWS = 25
+REPO_ROOT = Path(__file__).resolve().parents[3]
+CATEGORY_SCOPE = json.loads((REPO_ROOT / 'packages' / 'contracts' / 'amdc-category-scope.json').read_text(encoding='utf-8'))
 CATEGORY_COLORS = {
-    '超休闲': ('#FFD180', '#5D3600'),
-    '休闲': ('#A5D6A7', '#174D25'),
-    '壁纸': ('#CE93D8', '#4A1D54'),
-    'Launcher': ('#90CAF9', '#0D3B66'),
-    '杀毒软件、清理': ('#FFAB91', '#6D1B0D'),
-    '文件恢复': ('#FFF59D', '#5F4B00'),
-    'PDF阅读器': ('#80CBC4', '#004D40'),
+    category['label']: (f"#{category['fill']}", f"#{category['font']}")
+    for category in CATEGORY_SCOPE['categories']
 }
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$DataPath,
@@ -27,6 +27,8 @@ if ([string]::IsNullOrWhiteSpace($TemplateDir)) {
 $contractPath = Join-Path $scriptRoot '..\references\chart-layout-contract.json'
 $contract = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $data = Get-Content -LiteralPath $DataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+. (Join-Path $PSScriptRoot 'report-category-names.ps1')
+foreach ($reportCategory in $data.category.rows) { $reportCategory.name = Get-ReportCategoryName ([string]$reportCategory.name) }
 
 function Get-ElementChildren {
     param([System.Xml.XmlNode]$Node)
@@ -345,7 +347,7 @@ function Assert-Percent {
         [string]$Label
     )
 
-    if ($Value -lt 0 -or $Value -gt 100) {
+    if ([double]::IsNaN($Value) -or [double]::IsInfinity($Value) -or $Value -lt 0 -or $Value -gt 100) {
         throw "$Label must be between 0 and 100, got $Value"
     }
 }
@@ -504,6 +506,78 @@ function Update-GlobalChart {
     }
 }
 
+function Set-FittedGlobalValueLabels {
+    param([System.Xml.XmlDocument]$Svg)
+
+    $main = Get-MainGroup $Svg
+    $children = Get-ElementChildren $main
+    $fills = @{ US = '#5b5ce2'; T1 = '#20a7a0'; T2 = '#63bce3'; T3 = '#3867b9' }
+    foreach ($side in @(@{ Name = 'download'; X = 352 }, @{ Name = 'income'; X = 968 })) {
+        $segments = @($children | Where-Object {
+            $rect = Get-DirectRect $_
+            $null -ne $rect -and $rect.GetAttribute('width') -eq '220' -and
+            (Get-Translate $_)[0] -eq $side.X
+        })
+        $top = ($segments | ForEach-Object { (Get-Translate $_)[1] } | Measure-Object -Minimum).Minimum
+        $bottom = ($segments | ForEach-Object {
+            (Get-Translate $_)[1] + [double](Get-DirectRect $_).GetAttribute('height')
+        } | Measure-Object -Maximum).Maximum
+        $outside = @()
+        foreach ($code in @('US', 'T1', 'T2', 'T3')) {
+            $segment = $segments | Where-Object { (Get-DirectRect $_).GetAttribute('fill') -eq $fills[$code] } | Select-Object -First 1
+            $label = $children | Where-Object {
+                (Get-LeafText $_) -match "^$code\s" -and (((Get-Translate $_)[0] -lt 800) -eq ($side.Name -eq 'download'))
+            } | Select-Object -First 1
+            if ($null -eq $segment -or $null -eq $label) { throw 'Global segment or value label is missing' }
+            $rect = Get-DirectRect $segment
+            $text = Get-DirectText $label
+            $fontSize = [double]::Parse($text.GetAttribute('font-size'), $culture)
+            $height = [double]::Parse($rect.GetAttribute('height'), $culture)
+            $centerY = (Get-Translate $segment)[1] + ($height / 2)
+            $label.SetAttribute('data-amda-global-value', "$($side.Name).$code")
+            if ($height -lt ($fontSize + 12) -or (Get-EstimatedTextWidth $label) + 24 -gt 220) {
+                $outside += [pscustomobject]@{ Code = $code; Label = $label; SourceY = $centerY; Y = $centerY; FontSize = $fontSize }
+            } else {
+                $label.SetAttribute('data-amda-placement', 'inside')
+            }
+        }
+        $outside = @($outside | Sort-Object SourceY)
+        # Reserve the existing "other" annotation at the top; preserve source
+        # ordering and separate adjacent small-segment labels by a full glyph gap.
+        $previousY = $top
+        $previousFont = 24.0
+        foreach ($item in $outside) {
+            $item.Y = [math]::Max($item.SourceY, $previousY + (($previousFont + $item.FontSize) / 2) + 12)
+            $previousY = $item.Y
+            $previousFont = $item.FontSize
+        }
+        if ($outside.Count -gt 0 -and $outside[-1].Y -gt $bottom) {
+            $outside[-1].Y = $bottom
+            for ($index = $outside.Count - 2; $index -ge 0; $index--) {
+                $gap = (($outside[$index].FontSize + $outside[$index + 1].FontSize) / 2) + 12
+                $outside[$index].Y = [math]::Min($outside[$index].Y, $outside[$index + 1].Y - $gap)
+            }
+        }
+        foreach ($item in $outside) {
+            $label = $item.Label
+            Set-TextCenter $label ($side.X + 253) $item.Y
+            Set-TextHorizontalAlignment $label 'start'
+            (Get-DirectText $label).SetAttribute('fill', '#182230')
+            $label.SetAttribute('data-amda-placement', 'outside')
+            $leader = $Svg.CreateElement('g', $Svg.DocumentElement.NamespaceURI)
+            $leader.SetAttribute('data-amda-global-leader', "$($side.Name).$($item.Code)")
+            Set-Translate $leader ($side.X + 220) $item.SourceY
+            $path = $Svg.CreateElement('path', $Svg.DocumentElement.NamespaceURI)
+            $path.SetAttribute('d', [string]::Format($culture, 'M 0 0 L 11 0 L 22 {0:0.####}', ($item.Y - $item.SourceY)))
+            $path.SetAttribute('fill', 'none')
+            $path.SetAttribute('stroke', '#94a3b8')
+            $path.SetAttribute('stroke-width', '2')
+            [void]$leader.AppendChild($path)
+            [void]$main.AppendChild($leader)
+        }
+    }
+}
+
 function Update-TrendChart {
     param(
         [System.Xml.XmlDocument]$Svg,
@@ -548,9 +622,45 @@ function Update-TrendChart {
     $plotTop = [double]$contract.trend.plotTop
     $plotWidth = [double]$contract.trend.plotWidth
     $plotHeight = [double]$contract.trend.plotHeight
-    $axisMin = [double]$contract.trend.axisMin
-    $axisMax = [double]$contract.trend.axisMax
+    $defaultAxisMin = [double]$contract.trend.axisMin
+    $defaultAxisMax = [double]$contract.trend.axisMax
+    $axisMin = $defaultAxisMin
+    $axisMax = $defaultAxisMax
+    $allValues = @()
+    foreach ($item in $series) {
+        $values = @($ChartData.PSObject.Properties[$item.Key].Value | ForEach-Object { [double]$_ })
+        if ($values.Count -ne $dates.Count) {
+            throw "trend.$($item.Key) length must match trend.dates"
+        }
+        foreach ($value in $values) { Assert-Percent $value "trend.$($item.Key)" }
+        $allValues += $values
+    }
+    $minimumValue = ($allValues | Measure-Object -Minimum).Minimum
+    $maximumValue = ($allValues | Measure-Object -Maximum).Maximum
+    if ($minimumValue -lt $axisMin -or $maximumValue -gt $axisMax) {
+        # Keep every approved grid position; change only the percentage scale.
+        $axisMin = [math]::Min($axisMin, [math]::Floor($minimumValue / 5) * 5)
+        $axisStep = [math]::Max(5, [math]::Ceiling(([math]::Max($axisMax, $maximumValue) - $axisMin) / 35) * 5)
+        $axisMax = [math]::Min(100, $axisMin + (7 * $axisStep))
+        $axisLabels = @($children | Where-Object {
+            $position = Get-Translate $_
+            (Get-LeafText $_) -match '^\d+(?:\.\d+)?$' -and
+            $position[0] -lt $plotX -and $position[1] -ge ($plotTop - 30) -and
+            $position[1] -le ($plotTop + $plotHeight)
+        })
+        if ($axisLabels.Count -ne 8) { throw 'Trend template must contain eight vertical axis labels' }
+        foreach ($label in $axisLabels) {
+            $originalValue = [double]::Parse((Get-LeafText $label), $culture)
+            $scaledValue = $axisMin + (($originalValue - $defaultAxisMin) / ($defaultAxisMax - $defaultAxisMin)) * ($axisMax - $axisMin)
+            Set-LeafText $label ([string]::Format($culture, '{0:0.#}', $scaledValue))
+        }
+    }
+    $Svg.DocumentElement.SetAttribute('data-amda-axis-min', [string]::Format($culture, '{0:0.####}', $axisMin))
+    $Svg.DocumentElement.SetAttribute('data-amda-axis-max', [string]::Format($culture, '{0:0.####}', $axisMax))
 
+    if ($null -ne $ChartData.PSObject.Properties['windowStart']) {
+        Set-LeafText $children[0] '重点分组变化'
+    }
     $subtitle = $children[1]
     Set-LeafText $subtitle ([string]$ChartData.subtitle)
 
@@ -561,7 +671,7 @@ function Update-TrendChart {
         }
         foreach ($value in $values) {
             if ($value -lt $axisMin -or $value -gt $axisMax) {
-                throw "trend.$($item.Key) value $value is outside the fixed axis $axisMin-$axisMax"
+                throw "trend.$($item.Key) value $value is outside the resolved axis $axisMin-$axisMax"
             }
         }
         $line = @(
@@ -869,18 +979,38 @@ function Update-RegionsChart {
     if ($downloadBars.Count -ne 4 -or $incomeBars.Count -ne 4 -or $names.Count -ne 4 -or $downloadLabels.Count -ne 4 -or $incomeLabels.Count -ne 4) {
         throw 'Regions template dynamic nodes are incomplete'
     }
+    $defaultMaximum = [double]$contract.regions.maximum
+    $maximum = $defaultMaximum
+    $peak = 0.0
+    foreach ($item in $rows) {
+        $peak = [math]::Max($peak, (Get-DataNumber $item 'download' 'regions.download'))
+        $peak = [math]::Max($peak, (Get-DataNumber $item 'income' 'regions.income'))
+    }
+    while ($peak -gt $maximum) { $maximum = [math]::Min(100, $maximum * 2) }
+    if ($maximum -ne $defaultMaximum) {
+        $axisLabels = @($children | Where-Object {
+            $position = Get-Translate $_
+            (Get-LeafText $_) -match '^\d+(?:\.\d+)?%$' -and
+            $position[1] -gt 270 -and $position[1] -lt 320
+        })
+        if ($axisLabels.Count -ne 10) { throw 'Regions template must contain five axis labels per side' }
+        foreach ($label in $axisLabels) {
+            $originalValue = [double]::Parse((Get-LeafText $label).TrimEnd('%'), $culture)
+            Set-LeafText $label ([string]::Format($culture, '{0:0.#}%', $originalValue * $maximum / $defaultMaximum))
+        }
+    }
+    $Svg.DocumentElement.SetAttribute('data-amda-axis-min', '0')
+    $Svg.DocumentElement.SetAttribute('data-amda-axis-max', [string]::Format($culture, '{0:0.####}', $maximum))
+    $barWidthAtMaximum = 16.35 * $defaultMaximum
     $firstCenter = (Get-Translate $downloadBars[0])[1] + ($contract.regions.barHeight / 2)
     $rowStep = 132
     for ($row = 0; $row -lt 4; $row++) {
         $item = $rows[$row]
         $download = Get-DataNumber $item 'download' "regions.rows[$row].download"
         $income = Get-DataNumber $item 'income' "regions.rows[$row].income"
-        if ($download -gt $contract.regions.maximum -or $income -gt $contract.regions.maximum) {
-            throw "regions.rows[$row] exceeds the fixed 35% axis"
-        }
         $center = $firstCenter + ($rowStep * $row)
-        $downloadWidth = 16.35 * $download
-        $incomeWidth = 16.35 * $income
+        $downloadWidth = $barWidthAtMaximum * $download / $maximum
+        $incomeWidth = $barWidthAtMaximum * $income / $maximum
         $downloadRect = Get-DirectRect $downloadBars[$row]
         $incomeRect = Get-DirectRect $incomeBars[$row]
         $downloadRect.SetAttribute('width', [string]::Format($culture, '{0:0.####}', $downloadWidth))
@@ -995,6 +1125,53 @@ Invoke-CheckedScript (Join-Path $scriptRoot 'render-category-countries-chart.ps1
     OutputPath = Join-Path $topDir '04-countries.svg'
 }
 Copy-Item -LiteralPath (Join-Path $topDir '04-regions.svg') -Destination (Join-Path $topDir '05-regions.svg') -Force
+. (Join-Path $scriptRoot 'fit-chart-labels.ps1')
+$categoryPath = Join-Path $topDir '03-category.svg'
+[xml]$categorySvg = Get-Content -LiteralPath $categoryPath -Raw -Encoding UTF8
+Set-FittedCategoryLabels $categorySvg @($data.category.rows | ForEach-Object { [string]$_.name })
+Save-Svg $categorySvg $categoryPath
+
+# Fit values after typography/layout normalization, using the final glyph size.
+$globalPath = Join-Path $topDir '01-global.svg'
+[xml]$globalSvg = Get-Content -LiteralPath $globalPath -Raw -Encoding UTF8
+Set-FittedGlobalValueLabels $globalSvg
+Save-Svg $globalSvg $globalPath
+
+# Short bars cannot contain the full value plus padding: move the complete
+# label beyond the far end, retaining the original inset for bars that fit.
+$regionsPath = Join-Path $topDir '05-regions.svg'
+[xml]$regionsSvg = Get-Content -LiteralPath $regionsPath -Raw -Encoding UTF8
+$regionChildren = Get-ElementChildren (Get-MainGroup $regionsSvg)
+foreach ($side in @(
+    @{ Key = 'download'; Fill = '#2f67e8'; Left = $true },
+    @{ Key = 'income'; Fill = '#f05a00'; Left = $false }
+)) {
+    $bars = @($regionChildren | Where-Object {
+        $rect = Get-DirectRect $_
+        $null -ne $rect -and $rect.GetAttribute('fill') -eq $side.Fill -and $rect.GetAttribute('height') -eq '48.4'
+    } | Sort-Object { (Get-Translate $_)[1] })
+    $labels = @($regionChildren | Where-Object {
+        $text = Get-DirectText $_
+        $null -ne $text -and $text.GetAttribute('fill') -eq '#ffffff' -and
+        (Get-LeafText $_) -match '^\d+(?:\.\d+)?%$' -and
+        (((Get-Translate $_)[0] -lt 800) -eq $side.Left)
+    } | Sort-Object { (Get-Translate $_)[1] })
+    if ($bars.Count -ne 4 -or $labels.Count -ne 4) { throw 'Regions value label or bar count is incomplete' }
+    for ($index = 0; $index -lt 4; $index++) {
+        $labels[$index].SetAttribute('data-amda-region-value', $side.Key)
+        $labels[$index].SetAttribute('data-amda-placement', 'inside')
+        $width = [double]::Parse((Get-DirectRect $bars[$index]).GetAttribute('width'), $culture)
+        if ($width -lt ((Get-EstimatedTextWidth $labels[$index]) + (2 * [double]$contract.regions.innerPadding))) {
+            (Get-DirectText $labels[$index]).SetAttribute('fill', '#182230')
+            $barPosition = Get-Translate $bars[$index]
+            $labelY = (Get-Translate $labels[$index])[1]
+            $labelX = if ($side.Left) { $barPosition[0] - 12 } else { $barPosition[0] + $width + 12 }
+            Set-Translate $labels[$index] $labelX $labelY
+            $labels[$index].SetAttribute('data-amda-placement', 'outside')
+        }
+    }
+}
+Save-Svg $regionsSvg $regionsPath
 Invoke-CheckedScript (Join-Path $scriptRoot 'verify-chart-layout.ps1') @{
     InputDir = $topDir
 }

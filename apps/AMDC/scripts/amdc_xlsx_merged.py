@@ -22,30 +22,16 @@ from amdc_xlsx_common import (
 
 
 PROJECT_DIR = Path(os.environ.get('AMDC_PROJECT_DIR', Path.cwd())).resolve()
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+CATEGORY_SCOPE = json.loads((REPOSITORY_ROOT / 'packages' / 'contracts' / 'amdc-category-scope.json').read_text(encoding='utf-8'))
 
 
 def u(*codes):
     return ''.join(chr(x) for x in codes)
 
 
-ORDER = [
-    u(0x8D85, 0x4F11, 0x95F2),
-    u(0x4F11, 0x95F2),
-    u(0x58C1, 0x7EB8),
-    'Launcher',
-    u(0x6740, 0x6BD2, 0x8F6F, 0x4EF6, 0x3001, 0x6E05, 0x7406),
-    u(0x6587, 0x4EF6, 0x6062, 0x590D),
-    'PDF' + u(0x9605, 0x8BFB, 0x5668),
-]
-CAT_FILLS = {
-    ORDER[0]: 'DDEBF7',
-    ORDER[1]: 'E2EFDA',
-    ORDER[2]: 'D9EAD3',
-    'Launcher': 'FCE4D6',
-    ORDER[3]: 'FFF2CC',
-    ORDER[4]: 'EDEDED',
-    ORDER[5]: 'E1D5E7',
-}
+ORDER = [category['label'] for category in CATEGORY_SCOPE['categories']]
+CAT_FILLS = {category['label']: category['fill'] for category in CATEGORY_SCOPE['categories']}
 
 
 def load(cat, data_dir):

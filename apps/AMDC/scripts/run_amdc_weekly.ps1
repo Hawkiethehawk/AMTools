@@ -15,6 +15,20 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SkillRoot = Split-Path -Parent $ScriptDir
 $ProjectDir = (Resolve-Path $ProjectDir).Path
+$RepositoryRoot = (& git -C $ProjectDir rev-parse --show-toplevel 2>$null | Select-Object -First 1)
+if ([string]::IsNullOrWhiteSpace($RepositoryRoot)) {
+  throw "无法从 AMDC 项目目录解析仓库根目录: $ProjectDir"
+}
+$RepositoryRoot = (Resolve-Path -LiteralPath $RepositoryRoot.Trim()).Path
+$CategoryScopeFile = Join-Path $RepositoryRoot 'packages\contracts\amdc-category-scope.json'
+if (-not (Test-Path -LiteralPath $CategoryScopeFile -PathType Leaf)) {
+  throw "AMDC 品类契约不存在: $CategoryScopeFile"
+}
+$CategoryScope = Get-Content -LiteralPath $CategoryScopeFile -Raw -Encoding UTF8 | ConvertFrom-Json
+$RequiredCategories = @($CategoryScope.categories | ForEach-Object { [string]$_.label })
+if ($RequiredCategories.Count -ne 7 -or @($RequiredCategories | Select-Object -Unique).Count -ne 7) {
+  throw 'AMDC 品类契约必须包含七个唯一标签'
+}
 
 # 统一计算周锚点并传给 js/py：运行缓存放 Cache/<YYYYMMDD>/，唯一交付物放 output/AMDC-<YYYYMMDD>.xlsx。
 if (-not $WeekAnchor) {
@@ -38,10 +52,6 @@ $env:WEEK_ANCHOR = $WeekAnchor
 $Mon = $WeekAnchor.Replace('-', '')
 $CacheDir = Join-Path $ProjectDir ("Cache\{0}" -f $Mon)
 
-function U([int[]]$codes) {
-  -join ($codes | ForEach-Object { [char]$_ })
-}
-
 if ((-not $Categories -or $Categories.Count -eq 0) -and $env:AMDC_CATEGORIES) {
   try {
     # Windows PowerShell 5.1 会把 JSON 数组作为单个 Object[] 包装；先显式转换，
@@ -54,16 +64,14 @@ if ((-not $Categories -or $Categories.Count -eq 0) -and $env:AMDC_CATEGORIES) {
 }
 
 if (-not $Categories -or $Categories.Count -eq 0) {
-  $Categories = @(
-    (U 0x8D85,0x4F11,0x95F2),
-    (U 0x4F11,0x95F2),
-    (U 0x58C1,0x7EB8),
-    "Launcher",
-    (U 0x6740,0x6BD2,0x8F6F,0x4EF6,0x3001,0x6E05,0x7406),
-    (U 0x6587,0x4EF6,0x6062,0x590D),
-    ("PDF" + (U 0x9605,0x8BFB,0x5668))
-  )
+  $Categories = $RequiredCategories
 }
+$normalizedCategories = @($Categories | ForEach-Object { [string]$_.Trim() })
+if ($normalizedCategories.Count -ne $RequiredCategories.Count -or
+    (Compare-Object -ReferenceObject $RequiredCategories -DifferenceObject $normalizedCategories -CaseSensitive).Count -gt 0) {
+  throw "AMDC 只能按完整七类采集：$($RequiredCategories -join ', ')"
+}
+$Categories = $RequiredCategories
 
 # 从 amdc-config.json 读取默认值（env vars 优先，配置文件作为 fallback）
 $ConfigFile = Join-Path $ProjectDir "amdc-config.json"

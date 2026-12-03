@@ -1,6 +1,7 @@
 import argparse
 import csv
 import datetime as dt
+import hashlib
 import io
 import json
 import math
@@ -12,17 +13,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "output" / "charts"
 RAW_PATH = ROOT / "all-sheets-csv.json"
 OUT_PATH = ROOT / "analysis-data.json"
+CATEGORY_SCOPE_PATH = Path(__file__).resolve().parents[3] / "packages" / "contracts" / "amdc-category-scope.json"
+CATEGORY_SCOPE = json.loads(CATEGORY_SCOPE_PATH.read_text(encoding="utf-8"))
+CATEGORY_SCOPE_ID = CATEGORY_SCOPE["scopeId"]
+CATEGORY_DEFINITIONS = CATEGORY_SCOPE["categories"]
+CATEGORY_DEFINITION_BY_LABEL = {item["label"]: item for item in CATEGORY_DEFINITIONS}
+CATEGORIES = [item["label"] for item in CATEGORY_DEFINITIONS]
+NEW_LABELS = {item["label"] for item in CATEGORY_DEFINITIONS if item.get("newLabel")}
+EXCLUDED_HISTORICAL_LABELS = CATEGORY_SCOPE["excludedHistoricalLabels"]
+HISTORICAL_DISCLOSURE = CATEGORY_SCOPE["historicalPolicy"]["disclosure"]
 
-
-CATEGORIES = [
-    "Launcher",
-    "PDF阅读器",
-    "休闲",
-    "壁纸",
-    "文件恢复",
-    "杀毒软件、清理",
-    "超休闲",
-]
 MAIN_GROUPS = ["US", "T1", "T2", "T3"]
 
 # The country names and group membership below mirror references/report-contract.md.
@@ -113,10 +113,34 @@ def parse_top5(value):
     return dict(result)
 
 
-def load_records():
+def load_records(scope):
+    if not isinstance(scope, dict) or scope.get("scopeId") != CATEGORY_SCOPE_ID:
+        raise RuntimeError("采集口径记录缺失或版本不匹配，不能分析新版标签")
+    scoped_categories = scope.get("categories")
+    scoped_labels = [
+        item.get("label") if isinstance(item, dict) else str(item)
+        for item in scoped_categories
+    ] if isinstance(scoped_categories, list) else []
+    if scoped_labels != CATEGORIES:
+        raise RuntimeError("AMDA 仅接受完整七类采集口径")
+    for expected, actual in zip(CATEGORY_DEFINITIONS, scoped_categories):
+        if not isinstance(actual, dict) or str(actual.get("tagPath")) != str(expected.get("tagPath")):
+            raise RuntimeError(f"{expected['label']}的标签路径与固定契约不一致")
+    approved_weeks = scope.get("approvedNewLabelWeeks")
+    if not isinstance(approved_weeks, dict):
+        raise RuntimeError("采集口径记录缺少新版标签的已完成采集周")
+    normalized_approved_weeks = {}
+    for label in NEW_LABELS:
+        weeks = approved_weeks.get(label)
+        if not isinstance(weeks, list) or not weeks or any(parse_sheet_date(str(week)) is None for week in weeks):
+            raise RuntimeError(f"{label}缺少有效的新版标签采集周记录")
+        normalized_approved_weeks[label] = {parse_sheet_date(str(week)).isoformat() for week in weeks}
+
     source = json.loads(RAW_PATH.read_text(encoding="utf-8"))
     sheets = []
     records = []
+    excluded_label_counts = Counter()
+    excluded_unapproved_new_label_counts = Counter()
     header_expected = None
     for sheet in source["sheets"]:
         name = sheet["name"]
@@ -133,12 +157,21 @@ def load_records():
         elif header != header_expected:
             raise RuntimeError(f"字段头不一致:{name}")
         valid_rows = 0
+        source_rows = 0
         for row in rows[header_index + 1 :]:
             row = row + [""] * (len(header) - len(row))
             seq_text = row[0].strip() if row else ""
             if not re.fullmatch(r"\d+", seq_text):
                 continue
+            source_rows += 1
             record = dict(zip(header, row[: len(header)]))
+            label = str(record.get("品类", "")).strip()
+            if label not in CATEGORIES:
+                excluded_label_counts[label or "(empty)"] += 1
+                continue
+            if label in NEW_LABELS and date.isoformat() not in normalized_approved_weeks[label]:
+                excluded_unapproved_new_label_counts[label] += 1
+                continue
             record["_sheet"] = name
             record["_date"] = date.isoformat()
             record["_sequence"] = int(seq_text)
@@ -146,10 +179,23 @@ def load_records():
             record["_income_top5"] = parse_top5(record.get("近30天收入国Top5"))
             records.append(record)
             valid_rows += 1
-        sheets.append({"name": name, "date": date.isoformat(), "records": valid_rows, "range": sheet.get("range")})
+        sheets.append({
+            "name": name,
+            "date": date.isoformat(),
+            "records": valid_rows,
+            "source_records": source_rows,
+            "range": sheet.get("range"),
+        })
     sheets.sort(key=lambda item: item["date"])
     records.sort(key=lambda item: (item["_date"], item["_sequence"]))
-    return sheets, records, header_expected or []
+    return (
+        sheets,
+        records,
+        header_expected or [],
+        excluded_label_counts,
+        excluded_unapproved_new_label_counts,
+        normalized_approved_weeks,
+    )
 
 
 def side_entries(record, side):
@@ -252,6 +298,104 @@ def list_text(lines):
 
 def stats_for_window(records, side, window):
     return aggregate(records, side, supplement=window == "supplement")
+
+
+def build_category_completeness(records, dates):
+    """Describe category samples after strict current-label and batch-scope filtering."""
+    by_date = {date: [] for date in dates}
+    for record in records:
+        if record["_date"] in by_date:
+            by_date[record["_date"]].append(record)
+
+    weekly = []
+    for date in dates:
+        week_records = by_date[date]
+        counts = Counter(record.get("品类") for record in week_records)
+        missing = [category for category in CATEGORIES if counts[category] == 0]
+        weekly.append({
+            "date": date,
+            "record_count": len(week_records),
+            "category_counts": {category: counts[category] for category in CATEGORIES},
+            "observed_categories": [category for category in CATEGORIES if counts[category] > 0],
+            "missing_categories": missing,
+            "complete": not missing,
+        })
+
+    def window_coverage(window_dates):
+        categories = {}
+        for category in CATEGORIES:
+            category_weeks = {
+                date: [record for record in by_date[date] if record.get("品类") == category]
+                for date in window_dates
+            }
+            categories[category] = {
+                "record_week_count": sum(bool(rows) for rows in category_weeks.values()),
+                "download_valid_week_count": sum(
+                    any(record.get("_download_top5") for record in rows)
+                    for rows in category_weeks.values()
+                ),
+                "income_valid_week_count": sum(
+                    any(record.get("_income_top5") for record in rows)
+                    for rows in category_weeks.values()
+                ),
+                "missing_dates": [date for date, rows in category_weeks.items() if not rows],
+            }
+        return {"dates": window_dates, "week_count": len(window_dates), "categories": categories}
+
+    previous_window = window_coverage(dates[-8:-4])
+    recent_window = window_coverage(dates[-4:])
+
+    warnings = []
+    for week in weekly:
+        if week["missing_categories"]:
+            warnings.append({
+                "code": "MISSING_WEEK_CATEGORIES",
+                "date": week["date"],
+                "missing_categories": week["missing_categories"],
+                "message": (
+                    f"{week['date']}未取得{'、'.join(week['missing_categories'])}记录；"
+                    "缺失不补零；旧标签不映射为新版标签。"
+                ),
+            })
+    compositions = {tuple(week["observed_categories"]) for week in weekly}
+    if len(compositions) > 1:
+        warnings.append({
+            "code": "WEEKLY_CATEGORY_COMPOSITION_CHANGED",
+            "message": (
+                "各周实际纳入品类集合不同；周度趋势、全历史与最近4周比较同时受样本构成变化影响，"
+                "不能直接归因为市场变化。收入数据覆盖率仅以已纳入记录为分母，不代表7品类采集完整率。"
+            ),
+        })
+    for category, coverage in recent_window["categories"].items():
+        if coverage["record_week_count"] < recent_window["week_count"]:
+            warnings.append({
+                "code": "RECENT_CATEGORY_WEEKS_INCOMPLETE",
+                "category": category,
+                "observed_week_count": coverage["record_week_count"],
+                "expected_week_count": recent_window["week_count"],
+                "message": (
+                    f"{category}最近{recent_window['week_count']}周仅{coverage['record_week_count']}个周表有记录；"
+                    "近期品类及国家份额使用现有记录，不代表完整周数。"
+                ),
+            })
+
+    return {
+        "expected_categories": CATEGORIES.copy(),
+        "definitions": {
+            "missing_category": "来源周表中该品类无符合当前标签口径的记录，不表示该品类市场指标为零，也不同于已有记录的收入字段缺失。",
+            "record_week_count": "窗口内该品类至少有一条来源记录的周数。",
+            "download_valid_week_count": "窗口内该品类至少有一条可解析下载Top5记录的周数。",
+            "income_valid_week_count": "窗口内该品类至少有一条可解析收入Top5记录的周数。",
+            "income_coverage": "收入数据覆盖率仅以已有记录为分母，不代表7品类采集完整率。",
+        },
+        "weekly": weekly,
+        "latest_week": weekly[-1] if weekly else None,
+        "previous_four_weeks": previous_window,
+        "recent_four_weeks": recent_window,
+        "all_weeks_complete": all(week["complete"] for week in weekly),
+        "weekly_category_composition_stable": len(compositions) <= 1,
+        "comparison_warnings": warnings,
+    }
 
 
 def main_metric_row(label, values):
@@ -482,8 +626,17 @@ def build_report_tables(records, windows, categories):
     }
 
 
-def build_output():
-    sheets, records, headers = load_records()
+def build_output(scope):
+    raw_bytes = RAW_PATH.read_bytes()
+    snapshot_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    (
+        sheets,
+        records,
+        headers,
+        excluded_label_counts,
+        excluded_unapproved_new_label_counts,
+        normalized_approved_weeks,
+    ) = load_records(scope)
     dates = [sheet["date"] for sheet in sheets]
     if not dates:
         raise RuntimeError("没有合格的日期命名周表")
@@ -519,7 +672,24 @@ def build_output():
     income_valid = sum(1 for record in records if record["_income_top5"])
     categories_present = sorted({record.get("品类") for record in records})
     if categories_present != sorted(CATEGORIES):
-        raise RuntimeError(f"品类集合不符合固定7品类:{categories_present}")
+        missing = sorted(set(CATEGORIES) - set(categories_present))
+        raise RuntimeError(f"当前标签口径尚未覆盖全部七类，缺少: {missing}")
+
+    first_observed_week = {
+        label: min((record["_date"] for record in records if record.get("品类") == label), default=None)
+        for label in CATEGORIES
+    }
+    normalized_scope = {
+        "scope_id": CATEGORY_SCOPE_ID,
+        "categories": [
+            {"label": item["label"], "tag_path": item["tagPath"], "new_label": bool(item.get("newLabel"))}
+            for item in CATEGORY_DEFINITIONS
+        ],
+        "excluded_historical_labels": EXCLUDED_HISTORICAL_LABELS,
+        "approved_new_label_weeks": {label: sorted(normalized_approved_weeks[label]) for label in NEW_LABELS},
+        "first_observed_week": first_observed_week,
+        "disclosure": HISTORICAL_DISCLOSURE,
+    }
 
     global_download = aggregate(all_records, "download")
     global_income = aggregate(all_records, "income")
@@ -572,6 +742,11 @@ def build_output():
         "metadata": {
             "sheet_count": len(sheets),
             "sheets": sheets,
+            "snapshot_sha256": snapshot_sha256,
+            "batch_id": scope.get("batchId", ""),
+            "category_scope": normalized_scope,
+            "excluded_historical_label_record_counts": dict(excluded_label_counts),
+            "excluded_unapproved_new_label_record_counts": dict(excluded_unapproved_new_label_counts),
             "start_date": dates[0],
             "end_date": dates[-1],
             "records": len(records),
@@ -587,6 +762,7 @@ def build_output():
             "headers": headers,
             "category_record_counts": {category: sum(1 for record in records if record.get("品类") == category) for category in CATEGORIES},
             "latest_week_record_count": sum(1 for record in records if record["_date"] == dates[-1]),
+            "category_completeness": build_category_completeness(records, dates),
         },
         "global": {
             "subtitle": f"下载侧与收入侧的Top5国家地区份额结构·单位：%·{dates[0].replace('-', '/')}至{dates[-1].replace('-', '/')}",
@@ -632,7 +808,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Build canonical AMDA analysis data from exported weekly sheets")
     parser.add_argument("--raw", default=str(RAW_PATH))
     parser.add_argument("--output", default=str(OUT_PATH))
+    parser.add_argument("--scope", required=True, help="Batch-derived category scope JSON")
     args = parser.parse_args()
     RAW_PATH = Path(args.raw)
     OUT_PATH = Path(args.output)
-    build_output()
+    scope = json.loads(Path(args.scope).read_text(encoding="utf-8"))
+    build_output(scope)

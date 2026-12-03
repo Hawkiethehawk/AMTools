@@ -135,20 +135,28 @@ function requireMondayAnchor(value) {
   return text;
 }
 
-function u(...codes) { return String.fromCodePoint(...codes); }
-
-const CATS = [
-  u(0x8D85, 0x4F11, 0x95F2),
-  u(0x4F11, 0x95F2),
-  u(0x58C1, 0x7EB8),
-  'Launcher',
-  u(0x6740, 0x6BD2, 0x8F6F, 0x4EF6, 0x3001, 0x6E05, 0x7406),
-  u(0x6587, 0x4EF6, 0x6062, 0x590D),
-  'PDF' + u(0x9605, 0x8BFB, 0x5668),
-];
-
 const APP_ROOT = __dirname;
+const REPOSITORY_ROOT = path.resolve(APP_ROOT, '..', '..');
+const CATEGORY_SCOPE_FILE = path.join(REPOSITORY_ROOT, 'packages', 'contracts', 'amdc-category-scope.json');
+const CATEGORY_SCOPE = JSON.parse(fs.readFileSync(CATEGORY_SCOPE_FILE, 'utf-8'));
+const CATS = CATEGORY_SCOPE.categories.map(category => category.label);
 const SCRIPTS = path.join(APP_ROOT, 'scripts');
+
+function sameCategoryOrder(values, expected = CATS) {
+  return Array.isArray(values)
+    && values.length === expected.length
+    && values.every((value, index) => value === expected[index]);
+}
+
+function requireFixedCategoryScope(values, label) {
+  const unique = [...new Set((Array.isArray(values) ? values : []).map(value => String(value || '').trim()).filter(Boolean))];
+  const invalid = unique.filter(value => !CATS.includes(value));
+  if (invalid.length) throw new UsageError(`${label} contains unsupported categories: ${invalid.join(', ')}`);
+  if (unique.length && !sameCategoryOrder(unique)) {
+    throw new UsageError(`${label} must exactly match the AMDC category scope: ${CATS.join(', ')}`);
+  }
+  return CATS.slice();
+}
 
 // ── 工具函数 ──
 
@@ -345,8 +353,7 @@ function buildCollectionPlan(options) {
   const categories = optionValues(options.category);
   const topDepth = Number(options['top-depth'] || config.topDepth || 100);
   if (![100, 1000].includes(topDepth)) throw new UsageError('--top-depth must be 100 or 1000');
-  const invalidCategories = categories.filter(category => !CATS.includes(category));
-  if (invalidCategories.length) throw new UsageError(`unsupported categories: ${invalidCategories.join(', ')}`);
+  const selectedCategories = requireFixedCategoryScope(categories, 'collect plan categories');
   const selectedAccounts = accounts.length ? [...new Set(accounts)] : defaultAccounts(projectDir, config);
   if (!selectedAccounts.length) throw new CheckError('no AMDC account profiles were found');
   const unmanagedAccounts = selectedAccounts.filter(account => !isManagedAccountProfile(account));
@@ -355,7 +362,7 @@ function buildCollectionPlan(options) {
     try { return !fs.statSync(path.join(projectDir, account)).isDirectory(); } catch { return true; }
   });
   if (missingAccounts.length) throw new UsageError(`account profiles do not exist: ${missingAccounts.join(', ')}`);
-  const planSeed = `${Date.now()}|${weekAnchors.join(',')}|${selectedAccounts.join(',')}|${categories.join(',')}|${options.fresh ? 'fresh' : 'normal'}`;
+  const planSeed = `${Date.now()}|${weekAnchors.join(',')}|${selectedAccounts.join(',')}|${selectedCategories.join(',')}|${options.fresh ? 'fresh' : 'normal'}`;
   const plan = {
     schemaVersion: 1,
     kind: 'amdc.collection-plan',
@@ -365,7 +372,7 @@ function buildCollectionPlan(options) {
     mode: options.fresh ? 'fresh' : 'normal',
     weekAnchors,
     accounts: selectedAccounts,
-    categories: categories.length ? [...new Set(categories)] : CATS.slice(),
+    categories: selectedCategories,
     topDepth,
     listOnly: !!options['list-only'],
     skipExcel: !!options['skip-excel'],
@@ -387,9 +394,7 @@ function validateCollectionPlan(plan) {
   if (!Array.isArray(plan.accounts) || !plan.accounts.length || plan.accounts.some(account => !isManagedAccountProfile(account))) {
     throw new UsageError('collection plan contains invalid account profiles');
   }
-  if (!Array.isArray(plan.categories) || !plan.categories.length || plan.categories.some(category => !CATS.includes(category))) {
-    throw new UsageError('collection plan contains unsupported categories');
-  }
+  requireFixedCategoryScope(plan.categories, 'collection plan categories');
   if (![100, 1000].includes(Number(plan.topDepth))) throw new UsageError('collection plan topDepth must be 100 or 1000');
   if (typeof plan.listOnly !== 'boolean' || typeof plan.skipExcel !== 'boolean') {
     throw new UsageError('collection plan listOnly and skipExcel must be booleans');

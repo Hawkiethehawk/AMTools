@@ -11,6 +11,7 @@
     "status",
     "requestedWeeks",
     "categories",
+    "categoryScope",
     "topDepth",
     "artifacts"
   ],
@@ -26,8 +27,48 @@
     },
     "categories": {
       "type": "array",
-      "minItems": 1,
+      "minItems": 7,
+      "maxItems": 7,
       "items": { "type": "string", "minLength": 1 }
+    },
+    "categoryScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scopeId", "categories", "excludedHistoricalLabels", "historicalPolicy"],
+      "properties": {
+        "scopeId": { "type": "string", "minLength": 1 },
+        "categories": {
+          "type": "array",
+          "minItems": 7,
+          "maxItems": 7,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label", "tagPath", "newLabel"],
+            "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "tagPath": { "type": "string", "pattern": "^\\d+(,\\d+)*$" },
+              "newLabel": { "type": "boolean" }
+            }
+          }
+        },
+        "excludedHistoricalLabels": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "historicalPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unchangedLabels", "newLabelsUseOnlyCurrentLabelRecords", "doNotMapLegacyLabels", "preFirstObservedWeeks", "disclosure"],
+          "properties": {
+            "unchangedLabels": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "newLabelsUseOnlyCurrentLabelRecords": { "type": "boolean" },
+            "doNotMapLegacyLabels": { "type": "boolean" },
+            "preFirstObservedWeeks": { "type": "string", "minLength": 1 },
+            "disclosure": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
     },
     "topDepth": { "type": "integer", "enum": [100, 1000] },
     "artifacts": {

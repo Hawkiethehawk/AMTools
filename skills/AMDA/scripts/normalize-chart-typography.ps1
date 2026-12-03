@@ -49,7 +49,7 @@ foreach ($fileName in $charts.Keys) {
             $plainText = [regex]::Replace($node, '<[^>]+>', '')
             $fontSize = 24
 
-            if ($plainText -eq $rule.Title) {
+            if ($plainText -eq $rule.Title -or ($fileName -eq '02-trend.svg' -and $plainText -eq '重点分组变化')) {
                 $fontSize = 56
             }
             elseif ($rule.SectionTitles -contains $plainText) {

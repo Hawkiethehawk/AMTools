@@ -50,6 +50,12 @@ try {
     '--week', '2026-07-27',
     '--account', profile,
     '--category', '休闲',
+    '--category', '超休闲',
+    '--category', 'Customization & Ringtones',
+    '--category', 'Antivirus & Security',
+    '--category', 'File Management',
+    '--category', 'PDF Editors & Docusign',
+    '--category', 'Browsers & Search Engines',
     '--top-depth', '100',
     '--output', planPath,
   ]);
@@ -61,7 +67,10 @@ try {
   assert.strictEqual(created.plan.requiresConfirmation, true);
   assert.strictEqual(created.plan.signature.length, 64);
   assert.deepStrictEqual(created.plan.weekAnchors, ['2026-07-27']);
-  assert.deepStrictEqual(created.plan.categories, ['休闲']);
+  assert.deepStrictEqual(created.plan.categories, [
+    '休闲', '超休闲', 'Customization & Ringtones', 'Antivirus & Security',
+    'File Management', 'PDF Editors & Docusign', 'Browsers & Search Engines',
+  ]);
 
   result = run([
     '--json',

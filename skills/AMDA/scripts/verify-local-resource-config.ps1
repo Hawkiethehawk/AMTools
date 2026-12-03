@@ -52,5 +52,8 @@ function Get-ResourceUrl {
 
 Get-ResourceUrl -Section $config.data_workbook -Name '数据工作簿'
 Get-ResourceUrl -Section $config.formal_document -Name '正式文档'
+if ([string]::IsNullOrWhiteSpace([string]$config.formal_document.title)) {
+    throw '本地固定资源配置缺少正式文档标题。'
+}
 
 Write-Output 'LOCAL_RESOURCE_CONFIG: PASS'

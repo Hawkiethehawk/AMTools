@@ -10,17 +10,12 @@ const path = require('path');
 const RUN_DIR = process.argv[2] || '';
 const QUIET = process.argv.includes('--quiet');
 
-function u(...codes) { return String.fromCodePoint(...codes); }
-
-const CATS = [
-  u(0x8D85, 0x4F11, 0x95F2),
-  u(0x4F11, 0x95F2),
-  u(0x58C1, 0x7EB8),
-  'Launcher',
-  u(0x6740, 0x6BD2, 0x8F6F, 0x4EF6, 0x3001, 0x6E05, 0x7406),
-  u(0x6587, 0x4EF6, 0x6062, 0x590D),
-  'PDF' + u(0x9605, 0x8BFB, 0x5668),
-];
+const REPOSITORY_ROOT = path.resolve(__dirname, '..', '..', '..');
+const CATEGORY_SCOPE = JSON.parse(fs.readFileSync(
+  path.join(REPOSITORY_ROOT, 'packages', 'contracts', 'amdc-category-scope.json'),
+  'utf-8',
+));
+const CATS = CATEGORY_SCOPE.categories.map(category => category.label);
 
 function log(level, msg) {
   if (QUIET && level === 'info') return;

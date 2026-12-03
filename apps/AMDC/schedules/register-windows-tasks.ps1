@@ -14,41 +14,22 @@ $OutputEncoding = $utf8NoBom
 $ProjectDir = (Resolve-Path -LiteralPath $ProjectDir).Path
 
 function Resolve-PowerShellRuntime([string]$RequestedPath) {
-  $configuredTaskRuntime = try {
-    @('AMDC Weekly', 'AMDC Account Sync') |
-      ForEach-Object { Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue } |
-      ForEach-Object { @($_.Actions)[0].Execute } |
-      Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
-      Select-Object -First 1
-  } catch { $null }
-  $configuredPowerShell7 = if ([System.IO.Path]::GetFileName([string]$configuredTaskRuntime) -ieq 'pwsh.exe') {
-    $configuredTaskRuntime
+  $requiredPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
+  if ($RequestedPath -and -not [string]::Equals($RequestedPath, $requiredPath, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Scheduled tasks must use the stable PowerShell runtime: $requiredPath"
   }
-  $configuredWindowsPowerShell = if ($configuredTaskRuntime -and -not $configuredPowerShell7) {
-    $configuredTaskRuntime
-  }
-  $candidates = @(
-    $RequestedPath,
-    $env:AMDC_POWERSHELL,
-    $configuredPowerShell7,
-    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe' }),
-    $(if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh.exe' }),
-    $(try { (Get-Command pwsh.exe -ErrorAction Stop | Select-Object -First 1).Source } catch { $null }),
-    $configuredWindowsPowerShell,
-    (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'),
-    $(if ($PSVersionTable.PSEdition -eq 'Desktop') { Join-Path $PSHOME 'powershell.exe' })
-  ) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique
+  $candidates = @($requiredPath)
 
   foreach ($candidate in $candidates) {
     if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
     $versionText = & $candidate -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
     if ($LASTEXITCODE -ne 0 -or -not $versionText) { continue }
     $version = [version]([string]$versionText).Trim()
-    if ($version -ge [version]'5.1') {
+    if ($version -ge [version]'7.0') {
       return [pscustomobject]@{ Path = (Resolve-Path -LiteralPath $candidate).Path; Version = $version }
     }
   }
-  throw 'PowerShell 7 or Windows PowerShell 5.1 is required for scheduled tasks.'
+  throw 'PowerShell 7 at the stable WindowsApps alias is required for scheduled tasks.'
 }
 
 $runtime = Resolve-PowerShellRuntime $PowerShellPath

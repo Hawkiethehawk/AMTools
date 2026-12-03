@@ -7,7 +7,11 @@
 #
 param(
   [string]$ProjectDir = (Join-Path $PSScriptRoot '..'),
-  [switch]$DryRun
+  [switch]$DryRun,
+  [switch]$SkipNotifications,
+  [switch]$SkipCacheCleanup,
+  [int[]]$AuthRetryDelaysSeconds = @(300, 600),
+  [int[]]$GitHubRetryDelaysSeconds = @(15, 45, 120)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,6 +65,10 @@ function Send-Ntfy {
     [int]$Priority = 3,
     [string]$Tags = 'white_check_mark'
   )
+  if ($SkipNotifications) {
+    Write-SyncLog "已按请求跳过 ntfy 通知: $Title"
+    return
+  }
   if ($DryRun) {
     Write-SyncLog "[DryRun] 跳过 ntfy 通知: $Title"
     return
@@ -102,6 +110,20 @@ function Send-Ntfy {
     throw "ntfy notification failed: $Title (curl exit $LASTEXITCODE)"
   } else {
     Write-SyncLog "ntfy 已发送: $Title"
+  }
+}
+
+function Send-NtfyBestEffort {
+  param(
+    [string]$Title,
+    [string]$Body,
+    [int]$Priority = 3,
+    [string]$Tags = 'white_check_mark'
+  )
+  try {
+    Send-Ntfy -Title $Title -Body $Body -Priority $Priority -Tags $Tags
+  } catch {
+    Write-SyncLog "ntfy 通知异常，流程继续: $Title"
   }
 }
 
@@ -161,6 +183,74 @@ function ConvertFrom-AuthCheckOutput([string]$Output) {
     FailDirs = @($failDirs)
     UnknownDirs = @($unknownDirs)
     ProbeDetails = @($probeDetails)
+  }
+}
+
+function Test-AllProfilesAuthenticated {
+  param(
+    [string[]]$DiscoveredProfiles,
+    $AuthResult,
+    $Parsed,
+    [ref]$FailureReason
+  )
+
+  if ($null -ne $FailureReason) { $FailureReason.Value = $null }
+  if ($DiscoveredProfiles.Count -eq 0) {
+    if ($null -ne $FailureReason) { $FailureReason.Value = 'no_profiles' }
+    return $false
+  }
+  if (@($Parsed.FailDirs).Count -gt 0) {
+    if ($null -ne $FailureReason) { $FailureReason.Value = 'failed_profiles' }
+    return $false
+  }
+  if (@($Parsed.UnknownDirs).Count -gt 0) {
+    if ($null -ne $FailureReason) { $FailureReason.Value = 'unknown_profiles' }
+    return $false
+  }
+
+  $okDirs = @($Parsed.OkDirs)
+  if ($okDirs.Count -ne $DiscoveredProfiles.Count) {
+    if ($null -ne $FailureReason) { $FailureReason.Value = 'profile_count_mismatch' }
+    return $false
+  }
+
+  $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($dir in $okDirs) {
+    if (-not $seen.Add($dir)) {
+      if ($null -ne $FailureReason) { $FailureReason.Value = 'duplicate_ok_profile' }
+      return $false
+    }
+  }
+  $discovered = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($dir in $DiscoveredProfiles) {
+    if (-not $discovered.Add($dir)) {
+      if ($null -ne $FailureReason) { $FailureReason.Value = 'duplicate_discovered_profile' }
+      return $false
+    }
+    if (-not $seen.Contains($dir)) {
+      if ($null -ne $FailureReason) { $FailureReason.Value = 'profile_set_mismatch' }
+      return $false
+    }
+  }
+  return $true
+}
+
+function Test-AuthCheckRetryable {
+  param(
+    [string]$FailureReason,
+    [string[]]$FailDirs,
+    [string[]]$UnknownDirs
+  )
+
+  return ($FailureReason -eq 'unknown_profiles') -and
+    (@($FailDirs).Count -eq 0) -and
+    (@($UnknownDirs).Count -gt 0)
+}
+
+function Invoke-RetryDelay {
+  param([int]$Seconds)
+  if ($Seconds -gt 0) {
+    Start-Sleep -Seconds $Seconds
   }
 }
 
@@ -284,9 +374,30 @@ function Sync-Staging {
 }
 
 function Push-ToGitHub {
+  param(
+    [int[]]$RetryDelaysSeconds = $null,
+    [scriptblock]$SleepAction = $null,
+    [scriptblock]$GitRemoteAction = $null
+  )
   if ($DryRun) {
     Write-SyncLog '[DryRun] 跳过 git 提交与 GitHub 推送'
     return
+  }
+  $delays = if ($null -ne $RetryDelaysSeconds) {
+    @($RetryDelaysSeconds)
+  } elseif ($null -ne $script:GitHubRetryDelaysSeconds) {
+    @($script:GitHubRetryDelaysSeconds)
+  } else {
+    @(15, 45, 120)
+  }
+  $sleep = if ($null -ne $SleepAction) {
+    $SleepAction
+  } elseif ($null -ne $script:RetrySleepAction) {
+    $script:RetrySleepAction
+  } elseif (Get-Command -Name 'Invoke-RetryDelay' -ErrorAction SilentlyContinue) {
+    { param([int]$Seconds) Invoke-RetryDelay -Seconds $Seconds }
+  } else {
+    { param([int]$Seconds) if ($Seconds -gt 0) { Start-Sleep -Seconds $Seconds } }
   }
   $AccountRepoUrl = Get-AccountRepoUrl
   $prevEap = $ErrorActionPreference
@@ -302,7 +413,32 @@ function Push-ToGitHub {
       git -C $StagingDir remote add origin $AccountRepoUrl 2>$null | Out-Null
     }
     git -C $StagingDir config core.autocrlf false 2>$null | Out-Null
-    git -C $StagingDir fetch origin 2>$null | Out-Null
+
+    $fetchExitCode = 0
+    for ($attempt = 0; $attempt -le $delays.Count; $attempt++) {
+      if ($attempt -gt 0) {
+        $delaySeconds = [int]$delays[$attempt - 1]
+        Write-SyncLog "GitHub fetch 失败 (exit $fetchExitCode)，将在 ${delaySeconds} 秒后重试 (第 $attempt/$($delays.Count) 次)"
+        & $sleep $delaySeconds
+      }
+      if ($null -ne $GitRemoteAction) {
+        $fetchExitCode = [int](& $GitRemoteAction 'fetch' $StagingDir)
+      } else {
+        git -C $StagingDir fetch origin 2>$null | Out-Null
+        $fetchExitCode = $LASTEXITCODE
+      }
+      if ($fetchExitCode -eq 0) {
+        if ($attempt -gt 0) {
+          Write-SyncLog "GitHub fetch 重试成功 (第 $attempt/$($delays.Count) 次重试)"
+        }
+        break
+      }
+    }
+    if ($fetchExitCode -ne 0) {
+      Write-SyncLog "GitHub fetch 失败 (exit $fetchExitCode)"
+      throw 'GitHub fetch failed'
+    }
+
     $changed = git -C $StagingDir status --porcelain 2>$null
     if ($changed) {
       $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -320,21 +456,43 @@ function Push-ToGitHub {
       Write-SyncLog '暂无本地提交，跳过推送'
       return
     }
-    $remoteHead = git -C $StagingDir rev-parse origin/master 2>$null
-    if ($LASTEXITCODE -eq 0 -and $localHead -eq $remoteHead) {
+    $remoteHead = git -C $StagingDir rev-parse --verify refs/remotes/origin/master 2>$null
+    $hasRemoteHead = $LASTEXITCODE -eq 0
+    if ($hasRemoteHead -and $localHead -eq $remoteHead) {
       Write-SyncLog '远程已是最新，跳过推送'
       return
     }
 
-    $isFastForward = git -C $StagingDir merge-base --is-ancestor 'HEAD' 'origin/master' 2>$null
-    if ($LASTEXITCODE -eq 0) {
-      git -C $StagingDir push origin master 2>$null
-    } else {
-      Write-SyncLog '远程包含本地没有的提交，使用安全强制推送覆盖'
-      git -C $StagingDir push --force-with-lease origin master 2>$null
+    if ($hasRemoteHead) {
+      git -C $StagingDir merge-base --is-ancestor 'origin/master' 'HEAD' 2>$null
+      if ($LASTEXITCODE -ne 0) {
+        Write-SyncLog '远程包含本地没有的提交，停止推送以保留远端历史'
+        throw 'GitHub backup history diverged'
+      }
     }
-    if ($LASTEXITCODE -ne 0) {
-      Write-SyncLog "GitHub 推送失败 (exit $LASTEXITCODE)"
+
+    $pushExitCode = 0
+    for ($attempt = 0; $attempt -le $delays.Count; $attempt++) {
+      if ($attempt -gt 0) {
+        $delaySeconds = [int]$delays[$attempt - 1]
+        Write-SyncLog "GitHub 推送失败 (exit $pushExitCode)，将在 ${delaySeconds} 秒后重试 (第 $attempt/$($delays.Count) 次)"
+        & $sleep $delaySeconds
+      }
+      if ($null -ne $GitRemoteAction) {
+        $pushExitCode = [int](& $GitRemoteAction 'push' $StagingDir)
+      } else {
+        git -C $StagingDir push origin master 2>$null | Out-Null
+        $pushExitCode = $LASTEXITCODE
+      }
+      if ($pushExitCode -eq 0) {
+        if ($attempt -gt 0) {
+          Write-SyncLog "GitHub 推送重试成功 (第 $attempt/$($delays.Count) 次重试)"
+        }
+        break
+      }
+    }
+    if ($pushExitCode -ne 0) {
+      Write-SyncLog "GitHub 推送失败 (exit $pushExitCode)"
       throw 'GitHub push failed'
     }
     Write-SyncLog 'GitHub 推送成功'
@@ -349,51 +507,116 @@ try {
   $discovered = @(Get-DiscoveredProfiles)
   Write-SyncLog "发现账号目录: $($discovered.Count) 个"
 
-  Send-Ntfy -Title 'AMDC 账号备份 · 开始检测登录态' -Body "开始检测 AMDC 账号登录态，共 $($discovered.Count) 个账号。" -Priority 3 -Tags 'chart_with_upwards_trend'
+  Send-NtfyBestEffort -Title 'AMDC 账号备份 · 开始检测登录态' -Body "开始检测 AMDC 账号登录态，共 $($discovered.Count) 个账号。" -Priority 3 -Tags 'chart_with_upwards_trend'
 
-  $result = Invoke-AuthCheck
-  if ($result.ExitCode -eq -1) {
-    Write-SyncLog '登录态检测执行失败:'
-    foreach ($errLine in ($result.Output -split "`r?`n")) { Write-SyncLog "  $errLine" }
-    Send-Ntfy -Title 'AMDC 账号备份 · 登录态检测结果' -Body "检测执行失败，本次未同步。`n$($result.Output)" -Priority 4 -Tags 'warning'
-    throw 'auth check failed to run'
+  $authRetryDelays = if ($DryRun -and -not ($null -ne $PSBoundParameters -and $PSBoundParameters.ContainsKey('AuthRetryDelaysSeconds'))) {
+    @()
+  } elseif ($null -ne $AuthRetryDelaysSeconds) {
+    @($AuthRetryDelaysSeconds)
+  } else {
+    @(300, 600)
   }
+  $authMaxAttempts = $authRetryDelays.Count + 1
+  $authAttempt = 0
+  $okDirs = @()
+  $failDirs = @()
+  $unknownDirs = @()
+  $authFailureReason = $null
+  $allAuthenticated = $false
 
-  $parsed = ConvertFrom-AuthCheckOutput $result.Output
-  $okDirs = @($parsed.OkDirs)
-  $failDirs = @($parsed.FailDirs)
-  $unknownDirs = @($parsed.UnknownDirs)
-  foreach ($detail in $parsed.ProbeDetails) {
-    Write-SyncLog "探针详情: $($detail.Profile) category=$($detail.Category) status=$($detail.Status) attempts=$($detail.Attempts) durationMs=$($detail.DurationMs)"
+  for ($attempt = 0; $attempt -le $authRetryDelays.Count; $attempt++) {
+    $authAttempt = $attempt
+    if ($attempt -gt 0) {
+      $discovered = @(Get-DiscoveredProfiles)
+      Write-SyncLog "开始第 $($attempt + 1)/$authMaxAttempts 次账号登录态检测 (发现账号目录: $($discovered.Count) 个)"
+    }
+
+    $result = Invoke-AuthCheck
+    if ($result.ExitCode -eq -1) {
+      Write-SyncLog '登录态检测执行失败:'
+      foreach ($errLine in ($result.Output -split "`r?`n")) { Write-SyncLog "  $errLine" }
+      Send-NtfyBestEffort -Title 'AMDC 账号备份 · 登录态检测结果' -Body "检测执行失败，本次未同步。`n$($result.Output)" -Priority 4 -Tags 'warning'
+      throw 'auth check failed to run'
+    }
+
+    $parsed = ConvertFrom-AuthCheckOutput $result.Output
+    $okDirs = @($parsed.OkDirs)
+    $failDirs = @($parsed.FailDirs)
+    $unknownDirs = @($parsed.UnknownDirs)
+    $authFailureReason = $null
+    $allAuthenticated = Test-AllProfilesAuthenticated -DiscoveredProfiles $discovered -AuthResult $result -Parsed $parsed -FailureReason ([ref]$authFailureReason)
+    if ($allAuthenticated -and $result.ExitCode -ne 0) {
+      Write-SyncLog "账号检查退出码异常，但所有账号均明确返回 OK: $($result.ExitCode)"
+    }
+    foreach ($detail in $parsed.ProbeDetails) {
+      Write-SyncLog "探针详情: $($detail.Profile) category=$($detail.Category) status=$($detail.Status) attempts=$($detail.Attempts) durationMs=$($detail.DurationMs)"
+    }
+
+    Write-SyncLog "登录态结果: 通过 $($okDirs.Count)，失败 $($failDirs.Count)，未知 $($unknownDirs.Count)"
+    if ($failDirs.Count) { Write-SyncLog ("失败账号: " + ($failDirs -join ', ')) }
+    if ($unknownDirs.Count) { Write-SyncLog ("未知账号: " + ($unknownDirs -join ', ')) }
+
+    if ($allAuthenticated) {
+      if ($attempt -gt 0) {
+        Write-SyncLog "账号登录态重试检测通过 (第 $attempt/$($authRetryDelays.Count) 次重试)"
+      }
+      break
+    }
+
+    if ($attempt -lt $authRetryDelays.Count -and
+        (Test-AuthCheckRetryable -FailureReason $authFailureReason -FailDirs $failDirs -UnknownDirs $unknownDirs)) {
+      $delaySeconds = [int]$authRetryDelays[$attempt]
+      Write-SyncLog "账号检查出现未知账号且无明确失效账号，将在 ${delaySeconds} 秒后重试 (第 $($attempt + 1)/$($authRetryDelays.Count) 次)"
+      Invoke-RetryDelay -Seconds $delaySeconds
+      continue
+    }
+
+    break
   }
-
-  Write-SyncLog "登录态结果: 通过 $($okDirs.Count)，失败 $($failDirs.Count)，未知 $($unknownDirs.Count)"
-  if ($failDirs.Count) { Write-SyncLog ("失败账号: " + ($failDirs -join ', ')) }
-  if ($unknownDirs.Count) { Write-SyncLog ("未知账号: " + ($unknownDirs -join ', ')) }
 
   $resultLines = @("共 $($discovered.Count) 个账号：通过 $($okDirs.Count)，失败 $($failDirs.Count)，未知 $($unknownDirs.Count)。")
   if ($failDirs.Count) { $resultLines += ("失败： " + ($failDirs -join '、')) }
   if ($unknownDirs.Count) { $resultLines += ("未知： " + ($unknownDirs -join '、')) }
-  if (-not $failDirs.Count -and -not $unknownDirs.Count) { $resultLines += '全部账号登录态有效，将同步备份。' }
-  else { $resultLines += '未全部通过，仅备份通过账号。' }
-  $priority = if ($failDirs.Count -or $unknownDirs.Count) { 4 } else { 3 }
-  $tags = if ($failDirs.Count -or $unknownDirs.Count) { 'warning' } else { 'white_check_mark' }
-  Send-Ntfy -Title 'AMDC 账号备份 · 登录态检测结果' -Body ($resultLines -join "`n") -Priority $priority -Tags $tags
+  if ($allAuthenticated) {
+    if ($authAttempt -gt 0) {
+      $resultLines += "全部账号登录态有效（第 $authAttempt 次重试后通过），将同步备份。"
+    } else {
+      $resultLines += '全部账号登录态有效，将同步备份。'
+    }
+  } else {
+    if ($authAttempt -gt 0) {
+      $resultLines += "账号检查门禁未通过（reason=$authFailureReason，已重试 $authAttempt 次仍未通过），本次不备份。"
+    } else {
+      $resultLines += "账号检查门禁未通过（reason=$authFailureReason），本次不备份。"
+    }
+  }
+  $priority = if ($allAuthenticated) { 3 } else { 4 }
+  $tags = if ($allAuthenticated) { 'white_check_mark' } else { 'warning' }
+  Send-NtfyBestEffort -Title 'AMDC 账号备份 · 登录态检测结果' -Body ($resultLines -join "`n") -Priority $priority -Tags $tags
 
-  Invoke-AccountCacheCleanup
+  if (-not $allAuthenticated) {
+    Write-SyncLog "账号检查未全部通过: reason=$authFailureReason discovered=$($discovered.Count) ok=$($okDirs.Count) failed=$($failDirs.Count) unknown=$($unknownDirs.Count) retries=$authAttempt; 跳过缓存清理、备份与推送"
+    throw '账号检查未全部通过，已跳过同步与推送并请求计划任务重试。'
+  }
 
   if ($okDirs.Count -eq 0) {
     Write-SyncLog '没有登录态通过的账号，跳过同步与推送'
     throw '没有任何账号登录态通过，已跳过同步与推送并请求计划任务重试。'
   }
 
+  if ($SkipCacheCleanup) {
+    Write-SyncLog '已按请求跳过账号缓存清理'
+  } else {
+    Invoke-AccountCacheCleanup
+  }
+
   $syncStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
   $backupTimestamp = (Get-Date).ToUniversalTime().ToString('o')
   New-Item -ItemType Directory -Force -Path $StagingDir | Out-Null
   Sync-Staging -OkDirs $okDirs -BackupTimestamp $backupTimestamp
-  Push-ToGitHub
+  Push-ToGitHub -RetryDelaysSeconds $GitHubRetryDelaysSeconds
   $syncDurationSeconds = [Math]::Max(1, [int][Math]::Round($syncStopwatch.Elapsed.TotalSeconds))
-  Send-Ntfy -Title 'AMDC 账号备份 · 同步成功' -Body "账号配置同步成功，共 $($okDirs.Count) 个账号已完成 GitHub 备份。`n阶段耗时：${syncDurationSeconds}s" -Priority 3 -Tags 'white_check_mark'
+  Send-NtfyBestEffort -Title 'AMDC 账号备份 · 同步成功' -Body "账号配置同步成功，共 $($okDirs.Count) 个账号已完成 GitHub 备份。`n阶段耗时：${syncDurationSeconds}s" -Priority 3 -Tags 'white_check_mark'
   Write-SyncLog '===== AMDC 账号同步流程结束 ====='
 } catch {
   Write-SyncLog "账号同步流程异常: $($_.Exception.Message)"

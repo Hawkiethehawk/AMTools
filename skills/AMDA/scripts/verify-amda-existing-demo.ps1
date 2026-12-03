@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $AmdaProjectDir = (Resolve-Path -LiteralPath $AmdaProjectDir).Path
 $ChartsDir = Join-Path $AmdaProjectDir 'output\charts'
-$PowerShellPath = (Get-Process -Id $PID).Path
+$PowerShellPath = 'C:\Users\cy\AppData\Local\Microsoft\WindowsApps\pwsh.exe'
 $PythonPath = (Get-Command python -ErrorAction Stop).Source
 $TargetVerifier = Join-Path $PSScriptRoot 'verify-amda-demo-target.ps1'
 $DemoReadback = Join-Path $ChartsDir "demo-after-$BatchId.json"
@@ -70,9 +70,13 @@ function Invoke-PythonValidator {
 function Invoke-LarkJsonReadback([string]$DocumentUrl) {
     $savedUpdateNotifier = $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER
     $savedSkillsNotifier = $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER
+    $savedConsoleOutputEncoding = [Console]::OutputEncoding
     try {
         $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER = '1'
         $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = '1'
+        # lark-cli emits UTF-8; a fresh pwsh child decodes native stdout with the ANSI code page
+        # by default on Chinese Windows, which corrupts the payload before ConvertFrom-Json sees it.
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         for ($attempt = 1; $attempt -le 5; $attempt++) {
             $lines = & lark-cli docs +fetch --as user --doc $DocumentUrl --detail full --doc-format xml 2>&1
             $exitCode = $LASTEXITCODE
@@ -92,6 +96,7 @@ function Invoke-LarkJsonReadback([string]$DocumentUrl) {
         else { Remove-Item Env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER -ErrorAction SilentlyContinue }
         if ($null -ne $savedSkillsNotifier) { $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = $savedSkillsNotifier }
         else { Remove-Item Env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER -ErrorAction SilentlyContinue }
+            [Console]::OutputEncoding = $savedConsoleOutputEncoding
     }
     throw 'Registered AMDA Demo readback failed after 5 attempts'
 }
@@ -161,6 +166,10 @@ Invoke-PowerShellValidator -Name 'document' `
     -ScriptPath (Join-Path $PSScriptRoot 'verify-amda-document.ps1') `
     -ArgumentList @('-Content', $DemoReadback, '-ExpectedTitle', $ExpectedTitle, '-RemoteReadback') `
     -PassMarker 'REPORT_DOCUMENT_CHECK: PASS'
+Invoke-PythonValidator -Name 'category-language' `
+    -ScriptPath (Join-Path $PSScriptRoot 'verify-report-category-language.py') `
+    -ArgumentList @('--document', $DemoReadback, '--charts-dir', $ChartsDir) `
+    -PassMarker 'REPORT_CATEGORY_LANGUAGE: PASS'
 Invoke-PowerShellValidator -Name 'formal-parity' `
     -ScriptPath (Join-Path $PSScriptRoot 'verify-formal-parity.ps1') `
     -ArgumentList @('-FormalContent', $FormalReadback, '-DemoContent', $DemoReadback) `
@@ -173,6 +182,16 @@ Invoke-PythonValidator -Name 'source-drift' `
     -ScriptPath (Join-Path $PSScriptRoot 'verify-source-drift.py') `
     -ArgumentList @('--current', $SourceCurrent, '--baseline', $SourceBaseline, '--output', (Join-Path $ChartsDir "source-drift-audit-$BatchId.json")) `
     -PassMarker @('SOURCE_DRIFT_CHECK: PASS', 'SOURCE_DRIFT_CHECK: WARN')
+
+$analysisPayload = Get-Content -LiteralPath $Analysis -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($null -ne $analysisPayload.metadata -and $null -ne $analysisPayload.metadata.PSObject.Properties['category_completeness']) {
+    # Completeness-aware batches must prove their limitations on the fresh remote
+    # readback. Legacy analysis artifacts retain the existing eight audit checks.
+    Invoke-PythonValidator -Name 'category-disclosure' `
+        -ScriptPath (Join-Path $PSScriptRoot 'verify-report-category-disclosure.py') `
+        -ArgumentList @('--analysis', $Analysis, '--document', $DemoReadback) `
+        -PassMarker 'REPORT_CATEGORY_DISCLOSURE: PASS'
+}
 
 $readback = $readbackText | ConvertFrom-Json
 [xml]$xml = '<root>' + [string]$readback.data.document.content + '</root>'

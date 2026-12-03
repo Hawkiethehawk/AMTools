@@ -71,7 +71,7 @@ function seedHistoryFixture() {
           autoFresh: true,
           autoFreshReasons: [
             { category: '休闲', mismatchCount: 1 },
-            { category: '壁纸', mismatchCount: 2 },
+            { category: 'Customization & Ringtones', mismatchCount: 2 },
           ],
         },
       }, null, 2));
@@ -421,7 +421,7 @@ async function main() {
   }
   const expectedAutoFreshReasons = [
     { category: '休闲', mismatchCount: 1 },
-    { category: '壁纸', mismatchCount: 2 },
+    { category: 'Customization & Ringtones', mismatchCount: 2 },
   ];
   const repairedMetadata = JSON.parse(fs.readFileSync(path.join(testProjectDir, 'Cache', 'history', '20260803-012000-bbbb', 'metadata.json'), 'utf8'));
   const repairedIndex = JSON.parse(fs.readFileSync(path.join(testProjectDir, 'Cache', 'history', 'index.json'), 'utf8'));
@@ -469,8 +469,10 @@ async function main() {
        !amdaTriggerSource.includes('registry JSON must use exactly the keys') ||
        !amdaTriggerSource.includes('-ExpectedBatchId "$BatchId" -RequireEmpty') ||
        !amdaTriggerSource.includes('do not reimplement any registry or title validation with inline PowerShell') ||
-       !amdaTriggerSource.includes("'--include-row-prefix' is a valueless boolean switch") ||
-       !amdaTriggerSource.includes("first wrap the fragment in one synthetic '<root>...</root>' element") ||
+      !amdaTriggerSource.includes("'--include-row-prefix' is a valueless boolean switch") ||
+      !amdaTriggerSource.includes('Use the AMDC collection week $WeekAnchor as the effective analysis cutoff date.') ||
+      !amdaTriggerSource.includes('Exclude sheets dated after $WeekAnchor') ||
+      !amdaTriggerSource.includes("first wrap the fragment in one synthetic '<root>...</root>' element") ||
        !amdaTriggerSource.includes("pass '--output' a path relative to $AmdaProjectDir") ||
        !amdaTriggerSource.includes('identify JPEG or PNG from the file signature') ||
        !amdaTriggerSource.includes('Never fail only because the filename extension differs') ||
@@ -505,10 +507,12 @@ async function main() {
        !amdaExistingDemoAuditorSource.includes("'PNG'") ||
        !amdaTriggerSource.includes('output\\charts') ||
       !scheduleRegistrationSource.includes("'Microsoft\\WindowsApps\\pwsh.exe'") ||
-      !scheduleRegistrationSource.includes("'System32\\WindowsPowerShell\\v1.0\\powershell.exe'") ||
-      !scheduleRegistrationSource.includes("@('AMDC Weekly', 'AMDC Account Sync')") ||
-      !scheduleRegistrationSource.includes('$configuredPowerShell7') ||
-      !scheduleRegistrationSource.includes('$configuredWindowsPowerShell') ||
+      scheduleRegistrationSource.includes('System32\\WindowsPowerShell\\v1.0\\powershell.exe') ||
+      !scheduleRegistrationSource.includes('Scheduled tasks must use the stable PowerShell runtime:') ||
+      !scheduleRegistrationSource.includes('$candidates = @($requiredPath)') ||
+      !scheduleRegistrationSource.includes("$version -ge [version]'7.0'") ||
+      !scheduleRegistrationSource.includes("TaskName = 'AMDC Weekly'") ||
+      !scheduleRegistrationSource.includes("TaskName = 'AMDC Account Sync'") ||
       !weeklyScheduleSource.includes('command -v powershell.exe') ||
       !scheduleRegistrationSource.includes('Register-ScheduledTask') ||
       !scheduleRegistrationSource.includes('configurationHealthy') ||
@@ -555,7 +559,7 @@ async function main() {
 
   const settings = await (await fetch(`${base}/api/settings`)).json();
   if (settings.env.TOP_DEPTH !== '100') throw new Error(`default TOP_DEPTH should be 100, got ${settings.env.TOP_DEPTH}`);
-  if (!Array.isArray(settings.categoryOptions) || !settings.categoryOptions.includes('壁纸') || settings.categoryOptions.length !== 7) {
+  if (!Array.isArray(settings.categoryOptions) || !settings.categoryOptions.includes('Customization & Ringtones') || settings.categoryOptions.length !== 7) {
     throw new Error('category options should expose all seven supported categories');
   }
 
@@ -674,7 +678,7 @@ async function main() {
   if (!page.includes('id="topDepthMenu"') || !page.includes('id="topDepthOptions" role="listbox"') || !page.includes('function setTopDepth(value, persist)')) {
     throw new Error('top-depth control should use a page-native menu');
   }
-  if (!page.includes('id="categoryOptions"') || !page.includes('data-category value="壁纸"') || !page.includes('id="categoriesSelectAll"') || !page.includes("params.append('category', category)")) {
+  if (!page.includes('id="categoryOptions"') || !page.includes('data-category value="Customization &amp; Ringtones"') || !page.includes('id="categoriesSelectAll"') || !page.includes("params.append('category', category)")) {
     throw new Error('category selection control and run-query propagation missing');
   }
   if (!page.includes('grid-template-columns: repeat(4, 12.75rem)') || !page.includes('.category-field { min-width: 0; grid-column: span 2; }') ||

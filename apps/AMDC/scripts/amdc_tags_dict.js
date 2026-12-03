@@ -7,7 +7,13 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const DEFAULT_ENDPOINT = 'https://appmagic.rocks/api/v2/tags';
 const TOKEN_CACHE_NAME = 'amdc-token.json';
 const MAX_ACCOUNT_PROFILES = 20;
-const REQUIRED_IDS = [3, 126, 243572, 9, 76, 77, 243528, 115, 119, 243477, 243756, 244699];
+const REPOSITORY_ROOT = path.resolve(__dirname, '..', '..', '..');
+const CATEGORY_SCOPE = JSON.parse(fs.readFileSync(
+  path.join(REPOSITORY_ROOT, 'packages', 'contracts', 'amdc-category-scope.json'),
+  'utf-8',
+));
+const REQUIRED_IDS = [...new Set(CATEGORY_SCOPE.categories
+  .flatMap(category => String(category.tagPath).split(',').map(Number).filter(Number.isSafeInteger)))];
 
 function currentMondayCompact() {
   const d = new Date();
@@ -240,6 +246,8 @@ function flattenTags(nodes, parentIds = []) {
       name: tagName(raw),
       type: typeof raw.type === 'string' ? raw.type : '',
       parent_ids: toParentIds(raw.parent_ids ?? raw.parentIds, parentIds),
+      ...(Object.prototype.hasOwnProperty.call(raw, 'status') ? { status: raw.status } : {}),
+      ...(Object.prototype.hasOwnProperty.call(raw, 'score') ? { score: raw.score } : {}),
     };
     if (normalized && normalized.name) out.push(normalized);
     const nextParents = normalized ? [normalized.id] : parentIds;
@@ -270,24 +278,74 @@ function normalizeTags(payload) {
       name: tag.name || existing.name,
       type: tag.type || existing.type,
       parent_ids: [...new Set([...(existing.parent_ids || []), ...(tag.parent_ids || [])])],
+      ...(Object.prototype.hasOwnProperty.call(tag, 'status') ? { status: tag.status }
+        : Object.prototype.hasOwnProperty.call(existing, 'status') ? { status: existing.status } : {}),
+      ...(Object.prototype.hasOwnProperty.call(tag, 'score') ? { score: tag.score }
+        : Object.prototype.hasOwnProperty.call(existing, 'score') ? { score: existing.score } : {}),
     });
   }
   return Array.from(byId.values()).sort((a, b) => a.id - b.id);
 }
 
-function validateTags(tags) {
-  if (!Array.isArray(tags) || tags.length < 1000) {
-    throw new Error(`too few tags returned: ${Array.isArray(tags) ? tags.length : 0}`);
+function validateTags(tags, {
+  previousCount = 0, requiredIds = REQUIRED_IDS, requireActive = false, requireStatus = false,
+} = {}) {
+  if (!Array.isArray(tags) || !tags.length) throw new Error('tags dictionary must be a non-empty array');
+  if (!Array.isArray(requiredIds) || requiredIds.some(id => !Number.isSafeInteger(id))) {
+    throw new Error('required category tag ids must be an integer array');
+  }
+  requiredIds = [...new Set(requiredIds)];
+  const badIndex = tags.findIndex(t => !t || !Number.isSafeInteger(t.id) || typeof t.name !== 'string'
+    || !t.name.trim() || typeof t.type !== 'string' || !Array.isArray(t.parent_ids)
+    || t.parent_ids.some(id => !Number.isSafeInteger(id))
+    || (Object.prototype.hasOwnProperty.call(t, 'status') && !Number.isSafeInteger(t.status))
+    || (Object.prototype.hasOwnProperty.call(t, 'score') && (!Number.isFinite(t.score) || t.score < 0)));
+  if (badIndex >= 0) {
+    throw new Error(`invalid normalized tag row: ${String(JSON.stringify(tags[badIndex])).slice(0, 160)}`);
   }
   const ids = new Set(tags.map(t => t.id));
-  const missing = REQUIRED_IDS.filter(id => !ids.has(id));
+  if (ids.size !== tags.length) throw new Error('duplicate normalized tag ids');
+  const missing = requiredIds.filter(id => !ids.has(id));
   if (missing.length) {
     throw new Error(`required category tag ids missing: ${missing.join(',')}`);
   }
-  const bad = tags.find(t => !Number.isInteger(t.id) || !t.name || !Array.isArray(t.parent_ids));
-  if (bad) {
-    throw new Error(`invalid normalized tag row: ${JSON.stringify(bad).slice(0, 160)}`);
+
+  // Only the collection categories and their ancestors are a hard dependency.
+  // Unrelated taxonomy families (for example IP tags) may change independently.
+  const byId = new Map(tags.map(tag => [tag.id, tag]));
+  const visited = new Set();
+  const visiting = new Set();
+  function visit(id) {
+    if (visiting.has(id)) throw new Error(`required category tag parent cycle: ${id}`);
+    if (visited.has(id)) return;
+    visiting.add(id);
+    for (const parentId of byId.get(id).parent_ids) {
+      if (!byId.has(parentId)) throw new Error(`required category tag parent id missing: ${parentId} (from ${id})`);
+      visit(parentId);
+    }
+    visiting.delete(id);
+    visited.add(id);
   }
+  requiredIds.forEach(visit);
+
+  // Legacy offline dictionaries have no status. Online callers must require it;
+  // availability belongs to the selected categories and their ancestor chains.
+  const dependencies = [...visited].map(id => byId.get(id));
+  const unknownStatus = dependencies.filter(tag => !Object.prototype.hasOwnProperty.call(tag, 'status'));
+  if (requireStatus && unknownStatus.length) {
+    throw new Error(`required category tag status missing: ${unknownStatus.map(tag => `${tag.id} (${tag.name})`).join(', ')}`);
+  }
+  const inactive = dependencies.filter(tag => Object.prototype.hasOwnProperty.call(tag, 'status') && tag.status !== 3);
+  const inactiveMessage = inactive.length
+    ? `required category tags inactive (上游标签已停用): ${inactive.map(tag => `${tag.id} (${tag.name}, status=${tag.status})`).join(', ')}`
+    : '';
+  if (requireActive && inactive.length) throw new Error(inactiveMessage);
+
+  const warnings = previousCount > tags.length
+    ? [`tags dictionary count decreased: ${previousCount} -> ${tags.length}; required category tags and parent chains are valid`]
+    : [];
+  if (inactiveMessage) warnings.push(inactiveMessage);
+  return warnings;
 }
 
 function writeJsonAtomic(file, data) {
@@ -311,7 +369,16 @@ async function tryToken(args, profile, source, token) {
     return result;
   }
   const tags = normalizeTags(result.payload);
-  validateTags(tags);
+  let previousCount = 0;
+  for (const file of [args.out, path.join(args.projectDir, 'references', 'amdc-tags-full.json')]) {
+    try {
+      const previous = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      if (Array.isArray(previous)) { previousCount = previous.length; break; }
+    } catch {}
+  }
+  // Refresh the complete taxonomy, including inactive entries, without presenting
+  // inactive collection categories as usable. The collector enforces availability.
+  for (const warning of validateTags(tags, { previousCount, requireStatus: true })) console.warn(`[tags] WARN: ${warning}`);
   writeJsonAtomic(args.out, tags);
   console.log(`[tags] wrote ${tags.length} tags -> ${args.out}`);
   console.log(`[tags] types: ${typeSummary(tags)}`);

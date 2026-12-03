@@ -4,10 +4,15 @@ import json
 import re
 from pathlib import Path
 
+from report_categories import display_category, translate_category_text, new_series_boundary
+
 
 TABLE_WIDTH = 820
 SHORT_COLUMN_COMFORT = 44
 FLEXIBLE_COLUMN_MIN = 220
+CATEGORY_SCOPE_PATH = Path(__file__).resolve().parents[3] / "packages" / "contracts" / "amdc-category-scope.json"
+CATEGORY_SCOPE = json.loads(CATEGORY_SCOPE_PATH.read_text(encoding="utf-8"))
+FIXED_CATEGORY_NAMES = [item["label"] for item in CATEGORY_SCOPE["categories"]]
 
 
 def esc(value):
@@ -15,7 +20,7 @@ def esc(value):
 
 
 def rich(value):
-    rendered = esc(value)
+    rendered = esc(translate_category_text(value))
     for token in (
         "<br/>",
         "<latex>",
@@ -24,6 +29,9 @@ def rich(value):
         "</ol>",
         '<li seq="auto">',
         "</li>",
+        "<b>",
+        "</b>",
+        '<span text-color="red">',
         '<span background-color="red">',
         "</span>",
     ):
@@ -85,7 +93,7 @@ def callout(items, emoji, background, border):
 
 
 def visible_lines(value):
-    text = re.sub(r"<br\s*/?>", "\n", str(value), flags=re.I)
+    text = re.sub(r"<br\s*/?>", "\n", translate_category_text(value), flags=re.I)
     text = re.sub(r"<[^>]+>", "", text)
     return html.unescape(text).splitlines() or [""]
 
@@ -101,6 +109,19 @@ def estimated_no_wrap_width(value):
             width += 6
         else:
             width += 5
+    return width
+
+
+def estimated_decision_body_width(value):
+    # The live Feishu table body uses 14px text and about 32px horizontal inset.
+    # Full-width punctuation occupies a Chinese glyph, not the old 5px estimate.
+    width = 32
+    for character in str(value):
+        wide = ("\u4e00" <= character <= "\u9fa5"
+                or "\u3000" <= character <= "\u303f"
+                or "\uff01" <= character <= "\uff60"
+                or "\uffe0" <= character <= "\uffe6")
+        width += 14 if wide else 7
     return width
 
 
@@ -144,6 +165,15 @@ def allocate_table_widths(headers, rows, flexible_columns=None):
 
 def table(headers, rows, flexible_columns=None):
     widths, required = allocate_table_widths(headers, rows, flexible_columns)
+    if headers == ["品类", "IAA规模层", "IAP观察层", "收入数据覆盖率", "近期信号"]:
+        # Keep the existing column allocation; only these two body columns were
+        # proven to wrap in Edge despite the allocation estimator saying they fit.
+        for index in (2, 4):
+            required[index] = max(
+                (estimated_decision_body_width(line)
+                 for row in rows for line in visible_lines(row[index])),
+                default=0,
+            )
     left_columns = {index for index, width in enumerate(widths) if required[index] > width}
     colgroup = "<colgroup>" + "".join(f'<col width="{width}"/>' for width in widths) + "</colgroup>"
     head = "<thead><tr>" + "".join(
@@ -183,6 +213,58 @@ def nested(lines):
     return ordered([li(line) for line in lines])
 
 
+def category_disclosures(metadata):
+    """Place source-category limitations in existing narrative blocks only."""
+    completeness = metadata.get("category_completeness") or {}
+    missing_weeks = [week for week in completeness.get("weekly", []) if week.get("missing_categories")]
+    if not missing_weeks:
+        return {"scope": "", "trend": "", "recent": ""}
+
+    def emphasize(value):
+        return f'<b><span text-color="red">{value}</span></b>'
+
+    scope = "；".join(
+        emphasize(f"{week['date']}未取得{'、'.join(week['missing_categories'])}记录")
+        for week in missing_weeks
+    )
+    scope += "，历史记录仍保留，缺失不补零，也不延用旧周记录充当缺失周"
+    boundary = new_series_boundary(metadata)
+    if boundary and all(week["date"] < boundary["date"] and set(week["missing_categories"]).issubset(boundary["labels"]) for week in missing_weeks):
+        scope = ""  # The single new-series boundary sentence already covers these pre-switch weeks.
+    recent = completeness.get("recent_four_weeks") or {}
+    expected = recent.get("week_count", 4)
+    observed = [
+        f"{category}最近{expected}周窗口中仅{coverage['record_week_count']}个周表有记录"
+        for category, coverage in recent.get("categories", {}).items()
+        if coverage.get("record_week_count", expected) < expected
+    ]
+    return {
+        "scope": scope,
+        "trend": emphasize(
+            "各周实际纳入品类的样本构成不同，缺失周不宜与7类完整周直接比较，"
+            "不能单独归因为市场变化"
+        ),
+        "recent": "；".join(emphasize(item) for item in observed) + ("，近期品类及国家份额使用现有记录" if observed else ""),
+    }
+
+
+def category_scope_disclosure(metadata):
+    scope = metadata.get("category_scope") or {}
+    definitions = scope.get("categories") or []
+    labels = [item.get("label") for item in definitions if isinstance(item, dict) and item.get("label")]
+    if labels != FIXED_CATEGORY_NAMES:
+        raise RuntimeError("分析结果缺少完整的新版七类标签口径")
+    boundary = new_series_boundary(metadata)
+    if boundary:
+        value = (
+            f"休闲、超休闲沿用历史；其余五类仅纳入{boundary['date']}周起的新标签记录，"
+            "旧标签不并入，切换前缺失不补零，跨口径不直接比较"
+        )
+    else:
+        value = "休闲、超休闲沿用历史；新增品类仅使用各自新标签数据，旧标签不并入，缺失不补零，跨口径不直接比较"
+    return f'<b><span text-color="red">{value}</span></b>'
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--analysis", required=True)
@@ -205,6 +287,11 @@ def main():
     income_valid = metadata["income_valid_records"]
     download_coverage = 100.0 * download_valid / records if records else 0.0
     income_coverage = 100.0 * income_valid / records if records else 0.0
+    disclosures = category_disclosures(metadata)
+    scope_disclosure = category_scope_disclosure(metadata)
+    sample_limited = any(week.get("missing_categories") for week in (metadata.get("category_completeness") or {}).get("weekly", []))
+    category_names = FIXED_CATEGORY_NAMES
+    category_text = "、".join(category_names)
 
     global_rows = {row["group"]: row for row in report["global_rows"]}
     trend_rows = {row["label"]: row for row in report["trend_rows"]}
@@ -228,9 +315,13 @@ def main():
     t3_latest_direction = latest_direction(previous_t3, latest_t3)
     income_latest_direction = latest_direction(previous_income, latest_income)
     coverage_latest_direction = latest_direction(previous_coverage, latest_coverage)
-    min_t3, max_t3 = min(chart_data["trend"]["downloadT3"]), max(chart_data["trend"]["downloadT3"])
-    min_income, max_income = min(chart_data["trend"]["incomeUSPlusT1"]), max(chart_data["trend"]["incomeUSPlusT1"])
-    min_cov, max_cov = min(chart_data["trend"]["coverage"]), max(chart_data["trend"]["coverage"])
+    if sample_limited:
+        t3_latest_direction = t3_latest_direction.replace("最新周", "最新周已取得样本")
+        income_latest_direction = income_latest_direction.replace("最新周", "最新周已取得样本")
+        coverage_latest_direction = coverage_latest_direction.replace("最新周", "最新周已取得样本")
+    min_t3, max_t3 = min(analysis["trend"]["downloadT3"]), max(analysis["trend"]["downloadT3"])
+    min_income, max_income = min(analysis["trend"]["incomeUSPlusT1"]), max(analysis["trend"]["incomeUSPlusT1"])
+    min_cov, max_cov = min(analysis["trend"]["coverage"]), max(analysis["trend"]["coverage"])
 
     high_coverage = sorted(analysis["category"]["rows"], key=lambda row: -float(row["coverage"]))[:2]
     high_iaa = sorted(analysis["category"]["rows"], key=lambda row: -float(row["download"]))[:3]
@@ -251,7 +342,7 @@ def main():
     chunks.append("<h1>数据范围与口径</h1>")
     scope_items = [
         li(f"固定工作簿内本次纳入{start}至{end}的{sheets}个有效周度工作表，包含{start}和{end}"),
-        li(f"样本为{records}条“应用×周”记录，覆盖Launcher、PDF阅读器、休闲、壁纸、文件恢复、杀毒软件、清理、超休闲7个品类"),
+        li(f"样本为{records}条“应用×周”记录，本次按{category_text}七个品类统计；{scope_disclosure}" + (f"；{disclosures['scope']}" if disclosures["scope"] else "")),
         li(f"Top5国家地区份额的计算方式：仅当分母大于0且记录存在有效Top5数据时，单条记录内的归一化份额为<latex>p_{{i,g}}^{{(s)}}=x_{{i,g}}^{{(s)}}/\\sum_{{h\\in\\mathrm{{Top5}}_{{i}}^{{(s)}}}}x_{{i,h}}^{{(s)}}</latex>，再以<latex>P_{{g}}^{{(s)}}=\\frac{{1}}{{N_s}}\\sum_{{i\\in V_s}}p_{{i,g}}^{{(s)}}\\times100\\%</latex>在应用×周记录之间等权聚合。<span background-color=\"red\">计算份额仅表示目标国家地区在Top5国家地区的相对占比，并非实际的下载或收入占比</span>" + nested([
             "i (index)：一条“应用×周”记录",
             "s (side)：统计侧别，取下载侧或收入侧",
@@ -264,7 +355,7 @@ def main():
             "N_s (record count)：有效记录集合V_s中的记录数",
             "Top5 (top five countries or regions)：每条记录中排名前五的国家或地区",
         ])),
-        li(f"收入数据覆盖率的定义和计算方式：某一品类中存在有效收入国Top5信息的“应用×周”记录占该品类全部“应用×周”记录的比例，仅当全部记录数大于0时计算<latex>C_c=\\frac{{R_c}}{{A_c}}\\times100\\%</latex>" + nested([
+        li(f"收入数据覆盖率的定义和计算方式：某一品类中存在有效收入国Top5信息的“应用×周”记录占该品类全部“应用×周”记录的比例，仅当全部记录数大于0时计算<latex>C_c=\\frac{{R_c}}{{A_c}}\\times100\\%</latex>。收入数据覆盖率仅以已有应用×周记录为分母，不代表7品类采集完整率" + nested([
             "C (coverage rate)：收入数据覆盖率",
             "c (category)：品类",
             "R_c (valid income records)：品类c中存在有效收入国Top5信息的记录数",
@@ -277,8 +368,8 @@ def main():
     chunks.append("<h1>一、全球分组概览：规模层与收入层分离</h1>")
     chunks.append(svg_board(Path(args.charts_dir) / "01-global.svg"))
     chunks.append(callout([
-        f"全历史下载侧T3为{pct(d['T3'])}、T2为{pct(d['T2'])}，合计{pct(d['T3'] + d['T2'])}；最近4周T3为{pct(dr['T3'])}，IAA规模仍由T2/T3承接",
-        f"全历史收入侧US为{pct(i['US'])}、T1为{pct(i['T1'])}、T3为{pct(i['T3'])}；最近4周US+T1为{pct(ir['US'] + ir['T1'])}，IAP重点以各品类收入侧分组和覆盖率为准",
+        f"全历史下载侧T3为{pct(d['T3'])}、T2为{pct(d['T2'])}，合计{pct(d['T3'] + d['T2'])}；最近4周T3按应用×周记录等权聚合为{pct(dr['T3'])}，IAA规模仍由T2/T3承接",
+        f"全历史收入侧US为{pct(i['US'])}、T1为{pct(i['T1'])}、T3为{pct(i['T3'])}；最近4周US+T1按应用×周记录等权聚合为{pct(ir['US'] + ir['T1'])}，IAP重点以各品类收入侧分组和覆盖率为准",
         f"收入数据覆盖率全历史{pct(income_coverage)}、最近4周{pct(coverage['recent'])}，收入侧跨分层比较只作方向性观察",
     ], "💡", "light-blue", "blue"))
     chunks.append(table(
@@ -301,7 +392,7 @@ def main():
     chunks.append(callout([
         f"{sheets}周内下载侧T3周度范围为{pct(min_t3)}至{pct(max_t3)}，最新周{end}为{pct(latest_t3)}，{t3_latest_direction}但仍处于主要区间",
         f"收入侧US+T1周度范围为{pct(min_income)}至{pct(max_income)}，最新周为{pct(latest_income)}，{income_latest_direction}且需结合覆盖率解读",
-        f"收入数据覆盖率周度范围为{pct(min_cov)}至{pct(max_cov)}，最新周为{pct(latest_coverage)}，{coverage_latest_direction}，单周结论不宜外推",
+        f"收入数据覆盖率周度范围为{pct(min_cov)}至{pct(max_cov)}，最新周为{pct(latest_coverage)}，{coverage_latest_direction}，单周结论不宜外推" + (f"；{disclosures['trend']}" if sample_limited else ""),
     ], "💡", "light-blue", "blue"))
     chunks.append(table(
         ["指标", "全历史", "前4周", "最近4周", "近期变化", "近期特征"],
@@ -313,7 +404,7 @@ def main():
     ))
     chunks.append("<p></p>")
     chunks.append(callout([
-        f"T3下载侧最近4周均值为{pct(t3['recent'])}，前4周均值为{pct(t3['previous'])}，表内近期变化比较两段4周均值；最新周为{pct(latest_t3)}，结构方向未变",
+        f"T3下载侧最近4周的周度均值为{pct(t3['recent'])}，前4周的周度均值为{pct(t3['previous'])}，表内近期变化比较两段4周的周度均值；最新周为{pct(latest_t3)}，" + ("样本品类不齐，变化仅描述已取得样本" if sample_limited else "结构方向未变"),
         f"收入侧US+T1最近4周均值为{pct(income['recent'])}，但覆盖率为{pct(coverage['recent'])}；最新周为{pct(latest_income)}，{income_latest_direction}，升幅需结合样本解读",
         f"{sheets}周内收入侧波动较大，单周结论不宜外推",
     ], "✅", "light-green", "green"))
@@ -323,11 +414,11 @@ def main():
     chunks.append(callout([
         f"{high_iaa[0]['name']}、{high_iaa[1]['name']}和{high_iaa[2]['name']}下载侧T2+T3分别为{pct(high_iaa[0]['download'])}、{pct(high_iaa[1]['download'])}和{pct(high_iaa[2]['download'])}，IAA规模主要来自T2/T3",
         f"{high_coverage[0]['name']}和{high_coverage[1]['name']}收入数据覆盖率分别为{pct(high_coverage[0]['coverage'])}和{pct(high_coverage[1]['coverage'])}，收入侧更适合做横向观察",
-        f"{low_coverage[0]['name']}收入数据覆盖率仅为{pct(low_coverage[0]['coverage'])}，收入侧结构仅作方向性参考",
+        f"{low_coverage[0]['name']}收入数据覆盖率仅为{pct(low_coverage[0]['coverage'])}，收入侧结构仅作方向性参考" + (f"；{disclosures['recent']}" if disclosures["recent"] else ""),
     ], "💡", "light-blue", "blue"))
 
     cat_table_rows = []
-    for name in ["Launcher", "PDF阅读器", "休闲", "壁纸", "文件恢复", "杀毒软件、清理", "超休闲"]:
+    for name in category_names:
         row = category_rows[name]
         iap_layer = row["iap_layer"]
         iap_value = row.get("iap_value", row.get("income_focus"))
@@ -339,9 +430,9 @@ def main():
         cat_table_rows.append([name, row["iaa_layer"], iap_layer, pct(row["coverage"]), iap_note])
     chunks.append(table(["品类", "IAA规模层", "IAP观察层", "收入数据覆盖率", "近期信号"], cat_table_rows))
     chunks.append(callout([
-        "休闲和超休闲收入数据覆盖率较高，收入侧结构更适合作为横向观察",
-        "Launcher、壁纸和文件恢复下载侧T2+T3占比较高，IAA规模结构较稳定",
-        "杀毒软件、清理与低覆盖率品类的收入侧结构仅作方向性参考",
+        f"{high_coverage[0]['name']}和{high_coverage[1]['name']}收入数据覆盖率较高，收入侧结构更适合作为横向观察",
+        f"{high_iaa[0]['name']}、{high_iaa[1]['name']}和{high_iaa[2]['name']}全历史下载侧T2+T3占比较高" + ("，历史结构不代表缺失周的品类表现" if sample_limited else "，IAA规模结构较稳定"),
+        f"{low_coverage[0]['name']}、{low_coverage[1]['name']}和{low_coverage[2]['name']}收入侧结构仅作方向性参考",
     ], "✅", "light-green", "green"))
 
     chunks.append("<h2>分品类IAA重点国家</h2>")
@@ -352,7 +443,7 @@ def main():
         "本图只展示固定T2/T3范围内的下载侧重点国家及其份额，不能替代收入侧判断",
     ], "💡", "light-blue", "blue"))
     country_table_rows = []
-    for name in ["Launcher", "PDF阅读器", "休闲", "壁纸", "文件恢复", "杀毒软件、清理", "超休闲"]:
+    for name in category_names:
         row = category_country_rows[name]
         names = []
         shares = []
@@ -366,8 +457,8 @@ def main():
         flexible_columns=[],
     ))
     chunks.append(callout([
-        "印度和巴西是跨品类下载侧重点国家，印度尼西亚在多个品类进入前五",
-        "Launcher、壁纸和休闲的重点国家组合更集中于印度及亚洲与拉美国家",
+        f"印度和巴西是{category_text}中的跨品类下载侧重点国家，印度尼西亚在多个品类进入前五",
+        f"{high_iaa[0]['name']}、{high_iaa[1]['name']}和{high_iaa[2]['name']}的重点国家组合主要包括印度及亚洲与拉美国家",
         "分品类国家表只解释IAA规模层结构，不把下载侧重点延伸为IAP重点",
     ], "✅", "light-green", "green"))
 
@@ -407,14 +498,14 @@ def main():
             "口径边界：这些结果描述Top5国家地区份额结构，不能替代实际下载量或结算收入",
         ])),
         li("发展趋势", nested([
-            f"下载侧趋势：下载侧T3最近4周为{pct(t3['recent'])}，前4周为{pct(t3['previous'])}，最新周为{pct(latest_t3)}，方向维持高位",
+            f"下载侧趋势：下载侧T3最近4周为{pct(t3['recent'])}，前4周为{pct(t3['previous'])}，最新周为{pct(latest_t3)}，" + ("品类构成变化限制了周际可比性" if sample_limited else "方向维持高位"),
             f"收入侧趋势：收入侧US+T1最近4周为{pct(income['recent'])}，但收入数据覆盖率为{pct(coverage['recent'])}，收入侧上升只能作方向性观察",
             f"补充地区组：拉美下载侧为{pct(chart_data['regions']['rows'][2]['download'])}，东南亚下载侧为{pct(chart_data['regions']['rows'][3]['download'])}，两组只用于解释区域变化",
             f"可信度边界：收入数据覆盖率最近4周为{pct(coverage['recent'])}，趋势信号不外推为精确收入结论",
         ])),
         li("IAA品类与国家重心", nested([
             f"品类结构：{high_iaa[0]['name']}、{high_iaa[1]['name']}、{high_iaa[2]['name']}下载侧T2+T3为{pct(high_iaa[0]['download'])}、{pct(high_iaa[1]['download'])}、{pct(high_iaa[2]['download'])}",
-            "重点国家：印度和巴西是跨品类下载侧重点，印度尼西亚在多个品类进入前五",
+            f"重点国家：印度和巴西是{category_text}中的跨品类下载侧重点，印度尼西亚在多个品类进入前五",
             "国家边界：下载侧国家只用于解释IAA规模结构，不延伸为IAP收入判断",
         ])),
         li("IAP重点", nested([
@@ -424,7 +515,7 @@ def main():
         li("覆盖率限制", nested([
             f"收入侧覆盖率：全历史为{pct(income_coverage)}，最近4周为{pct(coverage['recent'])}",
             f"低覆盖品类：{low_coverage[0]['name']}、{low_coverage[1]['name']}和{low_coverage[2]['name']}的收入数据覆盖率较低",
-            "判断口径：收入侧缺失记录不按零收入处理，低覆盖率品类只保留方向性观察",
+            "判断口径：收入侧缺失记录不按零收入处理，低覆盖率品类只保留方向性观察" + ("；来源整类记录缺失与收入字段缺失分开判断" if sample_limited else ""),
         ])),
     ]
     chunks.append(ordered(summary_items))

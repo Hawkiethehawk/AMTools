@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 
+from trend_window import TREND_START, format_tick_dates, select_trend_window
 
 IAA_CODES = set(
     "AE AT BE BR CH CL CR CY CZ EE EG FI GR GU HR HU IE IL IS IT KW MO MX NG PL PR QA RU SV TH TR VI ZA "
@@ -62,6 +63,7 @@ def main():
         category_country_rows.append({"name": row["name"], "countries": countries, "other": other})
 
     trend = source["trend"]
+    trend_dates, trend_series = select_trend_window(trend)
     report = {
         "global": {
             "subtitle": "下载侧与收入侧的Top5国家地区份额结构·单位：%",
@@ -69,11 +71,12 @@ def main():
             "income": normalized_side(source["global"]["income"]),
         },
         "trend": {
-            "subtitle": f"{start}至{end}·按周统计·单位：%",
-            "dates": [date[5:].replace("-", "/") for date in trend["dates"]],
-            "downloadT3": [number(value) for value in trend["downloadT3"]],
-            "incomeUSPlusT1": [number(value) for value in trend["incomeUSPlusT1"]],
-            "coverage": [number(value) for value in trend["coverage"]],
+            "subtitle": f"{trend_dates[0].isoformat()}至{trend_dates[-1].isoformat()}·按周统计·单位：%",
+            "windowStart": TREND_START.isoformat(),
+            "dates": format_tick_dates(trend_dates),
+            "downloadT3": [number(value) for value in trend_series["downloadT3"]],
+            "incomeUSPlusT1": [number(value) for value in trend_series["incomeUSPlusT1"]],
+            "coverage": [number(value) for value in trend_series["coverage"]],
         },
         "category": {
             "note": "同一品类中，上下两条分别对应下载T2+T3与收入US+T1；右列为收入数据覆盖率",

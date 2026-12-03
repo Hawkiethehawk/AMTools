@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)]
     [string]$InputDir
 )
@@ -7,6 +7,11 @@ $ErrorActionPreference = 'Stop'
 $culture = [System.Globalization.CultureInfo]::InvariantCulture
 $contractPath = Join-Path $PSScriptRoot '..\references\chart-layout-contract.json'
 $contract = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$categoryScopePath = Join-Path $PSScriptRoot '..\..\..\packages\contracts\amdc-category-scope.json'
+$categoryScope = Get-Content -LiteralPath $categoryScopePath -Raw -Encoding UTF8 | ConvertFrom-Json
+. (Join-Path $PSScriptRoot 'report-category-names.ps1')
+$CategoryLabels = @($categoryScope.categories | ForEach-Object { Get-ReportCategoryName ([string]$_.label) })
+if ($CategoryLabels.Count -ne 7) { throw 'AMDC 品类契约必须包含七个标签' }
 $tolerance = 0.001
 $expectedFiles = @(
     '01-global.svg',
@@ -386,7 +391,7 @@ function Assert-CategoryCountryRows {
     )
 
     $children = Get-ElementChildren $Main
-    $expectedNames = @('Launcher', 'PDF阅读器', '休闲', '壁纸', '文件恢复', '杀毒软件、清理', '超休闲')
+    $expectedNames = $CategoryLabels
     $nameNodes = @($children | Where-Object { (Get-TextLabel $_) -in $expectedNames })
     if ($nameNodes.Count -ne 7) {
         Add-CheckError "04-countries.svg must contain seven category labels, got $($nameNodes.Count)"
@@ -407,6 +412,38 @@ function Assert-CategoryCountryRows {
     })
     if ($legendMarkers.Count -ne $legendLabels.Count) {
         Add-CheckError "04-countries.svg legend marker count must match labels, got $($legendMarkers.Count) markers and $($legendLabels.Count) labels"
+    }
+    $legendItems = @($legendMarkers | Sort-Object { [double]$_.SelectSingleNode('./*[local-name()="rect"]').GetAttribute('x') })
+    $previousRight = $null
+    $legendLeft = $null
+    $legendRight = $null
+    foreach ($item in $legendItems) {
+        $rect = $item.SelectSingleNode('./*[local-name()="rect"]')
+        $label = $item.SelectSingleNode('./*[local-name()="text"]')
+        $tspan = if ($null -ne $label) { $label.SelectSingleNode('./*[local-name()="tspan"]') } else { $null }
+        if ($null -eq $tspan -or (Get-TextLabel $item) -notmatch '^[A-Z]{2}$') {
+            Add-CheckError '04-countries.svg legend item must contain one positioned country label'
+            continue
+        }
+        $left = [double]$rect.GetAttribute('x')
+        $textX = [double]$tspan.GetAttribute('x')
+        $fontSize = [double]$label.GetAttribute('font-size')
+        $right = $textX + ($fontSize * (Get-TextLabel $item).Length)
+        if ($textX -lt ($left + [double]$rect.GetAttribute('width'))) {
+            Add-CheckError '04-countries.svg legend label overlaps its marker'
+        }
+        if ($null -ne $previousRight -and ($left - $previousRight) -lt ([double]$contract.spacing.minimumElementGap - $tolerance)) {
+            Add-CheckError '04-countries.svg legend items are too close together'
+        }
+        if ($null -eq $legendLeft) { $legendLeft = $left }
+        $legendRight = $right
+        $previousRight = $right
+    }
+    if ($null -ne $legendLeft -and $null -ne $legendRight) {
+        if ($legendLeft -lt -$tolerance -or $legendRight -gt ([double]$contract.categoryCountries.noteDividerWidth + $tolerance)) {
+            Add-CheckError '04-countries.svg legend extends beyond the chart content width'
+        }
+        Assert-Approx (($legendLeft + $legendRight) / 2) ([double]$contract.categoryCountries.legendCenterX) '04-countries.svg legend center'
     }
 
     $bars = @($children | Where-Object {
@@ -455,6 +492,17 @@ function Assert-CategoryCountryRows {
     $notes = @($children | Where-Object { (Get-TextLabel $_) -match '^每个品类展示下载侧T2/T3范围内Top5重点国家' })
     if ($notes.Count -ne 1) {
         Add-CheckError '04-countries.svg note is missing'
+    }
+    elseif ($null -ne $noteDivider) {
+        $notePosition = Get-AbsolutePosition $notes[0] $Root
+        $dividerPosition = Get-AbsolutePosition $noteDivider $Root
+        $noteText = if ($notes[0].LocalName -eq 'text') { $notes[0] } else { Get-TextNode $notes[0] }
+        $noteSpan = $noteText.SelectSingleNode(".//*[local-name()='tspan'][@y]")
+        $baselineY = $notePosition[1] + $(if ($null -ne $noteSpan) { [double]$noteSpan.GetAttribute('y') } else { [double]$noteText.GetAttribute('y') })
+        $noteFontSize = [double]$noteText.GetAttribute('font-size')
+        if (($baselineY - $noteFontSize - $dividerPosition[1]) -lt 36) {
+            Add-CheckError '04-countries.svg note must reserve 36px beyond its full glyph height for whiteboard baseline normalization'
+        }
     }
 }
 
@@ -540,6 +588,7 @@ function Assert-GlobalChart {
             Add-CheckError "01-global.svg $($side.Name) segment count is not five"
             continue
         }
+        $outsideLabels = @()
         foreach ($code in @('US', 'T1', 'T2', 'T3')) {
             $label = $children | Where-Object {
                 $text = Get-TextLabel $_
@@ -563,8 +612,37 @@ function Assert-GlobalChart {
             } | Select-Object -First 1
             $segmentPosition = Get-AbsolutePosition $segment $Root
             $rect = $segment.SelectSingleNode('./*[local-name()="rect"]')
-            Assert-Approx $labelPosition[0] ($segmentPosition[0] + ([double]$rect.GetAttribute('width') / 2)) "01-global.svg $($side.Name) $code horizontal center"
-            Assert-Approx $labelPosition[1] ($segmentPosition[1] + ([double]$rect.GetAttribute('height') / 2)) "01-global.svg $($side.Name) $code vertical center"
+            $fontSize = [double](Get-TextNode $label).GetAttribute('font-size')
+            $segmentCenterY = $segmentPosition[1] + ([double]$rect.GetAttribute('height') / 2)
+            $needsOutside = [double]$rect.GetAttribute('height') -lt ($fontSize + 12) -or (Get-EstimatedTextWidth $label) + 24 -gt [double]$rect.GetAttribute('width')
+            if ($needsOutside) {
+                $outsideLabels += $label
+                $text = Get-TextNode $label
+                if ($label.GetAttribute('data-amda-placement') -ne 'outside' -or $text.GetAttribute('fill') -ne '#182230' -or $text.GetAttribute('text-anchor') -ne 'start') {
+                    Add-CheckError "01-global.svg $($side.Name) $code short segment requires a dark external value label"
+                }
+                Assert-Approx $labelPosition[0] ($segmentPosition[0] + [double]$rect.GetAttribute('width') + 33) "01-global.svg $($side.Name) $code external label gap"
+                $leader = @($children | Where-Object { $_.GetAttribute('data-amda-global-leader') -eq "$($side.Name).$code" })
+                if ($leader.Count -ne 1) {
+                    Add-CheckError "01-global.svg $($side.Name) $code external label must have one leader"
+                } else {
+                    $leaderPosition = Get-AbsolutePosition $leader[0] $Root
+                    Assert-Approx $leaderPosition[0] ($segmentPosition[0] + [double]$rect.GetAttribute('width')) "01-global.svg leader source X"
+                    Assert-Approx $leaderPosition[1] $segmentCenterY '01-global.svg leader source Y'
+                    $leaderPath = Get-PathNode $leader[0]
+                    if ($null -eq $leaderPath -or $leaderPath.GetAttribute('d') -notmatch '^M 0 0 L 11 0 L 22 ([-+0-9.eE]+)$') {
+                        Add-CheckError '01-global.svg external value leader path is invalid'
+                    } else {
+                        Assert-Approx ([double]::Parse($Matches[1], $culture)) ($labelPosition[1] - $segmentCenterY) '01-global.svg leader label endpoint'
+                    }
+                }
+            } else {
+                Assert-Approx $labelPosition[0] ($segmentPosition[0] + ([double]$rect.GetAttribute('width') / 2)) "01-global.svg $($side.Name) $code horizontal center"
+                Assert-Approx $labelPosition[1] $segmentCenterY "01-global.svg $($side.Name) $code vertical center"
+                if ((Get-TextNode $label).GetAttribute('fill') -ne '#ffffff') {
+                    Add-CheckError "01-global.svg $($side.Name) $code fitting segment must retain its white inside label"
+                }
+            }
             if ((Get-TextNode $label).GetAttribute('font-weight') -eq 'bold') {
                 Add-CheckError "01-global.svg $($side.Name) $code data is bold"
             }
@@ -583,6 +661,17 @@ function Assert-GlobalChart {
             $rect = $_.SelectSingleNode('./*[local-name()="rect"]')
             $position[1] + [double]$rect.GetAttribute('height')
         } | Measure-Object -Maximum).Maximum
+        $annotationY = $top
+        $annotationFont = 24.0
+        foreach ($label in @($outsideLabels | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })) {
+            $position = Get-AbsolutePosition $label $Root
+            $labelFont = [double](Get-TextNode $label).GetAttribute('font-size')
+            if ($position[1] - $annotationY -lt (($annotationFont + $labelFont) / 2) + 11.9 -or $position[1] -gt $bottom + 0.1) {
+                Add-CheckError "01-global.svg $($side.Name) external value labels overlap or leave the bar annotation range"
+            }
+            $annotationY = $position[1]
+            $annotationFont = $labelFont
+        }
         $fontSize = [double](Get-TextNode $sideTitles[0]).GetAttribute('font-size')
         $topGap = $top - ((Get-AbsolutePosition $sideTitles[0] $Root)[1] + ($fontSize / 2))
         $bottomGap = ((Get-AbsolutePosition $sideTitles[1] $Root)[1] - ($fontSize / 2)) - $bottom
@@ -717,7 +806,7 @@ function Assert-TrendRows {
 
     $dateLabels = @(
         $children |
-            Where-Object { (Get-TextLabel $_) -match '^\d{2}/\d{2}$' } |
+            Where-Object { (Get-TextLabel $_) -match '^(?:\d{4}/)?\d{2}/\d{2}$' } |
             Sort-Object { (Get-AbsolutePosition $_ $Root)[0] }
     )
     $endpointLabels = @(
@@ -858,16 +947,7 @@ function Assert-CategoryRows {
         Assert-Approx ((Get-AbsolutePosition $bottomBoundary $Root)[1]) ((Get-AbsolutePosition $boundaries[-1] $Root)[1]) '03-category bottom boundary Y'
     }
 
-    $categoryLabels = @(
-        '品类',
-        'Launcher',
-        'PDF阅读器',
-        '休闲',
-        '壁纸',
-        '文件恢复',
-        '杀毒软件、清理',
-        '超休闲'
-    )
+    $categoryLabels = @('品类') + $CategoryLabels
     $mainPosition = Get-AbsolutePosition $Main $Root
     $expectedCategoryX = $mainPosition[0] + [double]$contract.category.categoryCenterX
     $expectedCoverageX = $mainPosition[0] + [double]$contract.category.coverageCenterX
@@ -895,7 +975,7 @@ function Assert-CategoryRows {
         $label = Get-TextLabel $_
         $position = Get-AbsolutePosition $_ $Root
         $label -match '^\d+(?:\.\d+)?%$' -and
-        $position[0] -gt ($mainPosition[0] + 1200) -and
+        [math]::Abs($position[0] - $expectedCoverageX) -lt 1 -and
         $position[1] -gt 300 -and
         $position[1] -lt 800
     })
@@ -998,21 +1078,43 @@ function Assert-RegionRows {
     $downloadLabels = @($children | Where-Object {
         $text = Get-TextNode $_
         (Get-TextLabel $_) -match '^\d+(?:\.\d+)?%$' -and
-        $null -ne $text -and $text.GetAttribute('fill') -eq '#ffffff' -and
+        $null -ne $text -and ($text.GetAttribute('fill') -eq '#ffffff' -or $_.GetAttribute('data-amda-region-value') -in @('download', 'income')) -and
         (Get-AbsolutePosition $_ $Root)[0] -lt ((Get-AbsolutePosition $Main $Root)[0] + 800)
     } | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
     $incomeLabels = @($children | Where-Object {
         $text = Get-TextNode $_
         (Get-TextLabel $_) -match '^\d+(?:\.\d+)?%$' -and
-        $null -ne $text -and $text.GetAttribute('fill') -eq '#ffffff' -and
+        $null -ne $text -and ($text.GetAttribute('fill') -eq '#ffffff' -or $_.GetAttribute('data-amda-region-value') -in @('download', 'income')) -and
         (Get-AbsolutePosition $_ $Root)[0] -ge ((Get-AbsolutePosition $Main $Root)[0] + 800)
     } | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
+    if ($downloadLabels.Count -ne 4 -or $incomeLabels.Count -ne 4) {
+        Add-CheckError '05-regions must contain four value labels per side'
+        return
+    }
     for ($index = 0; $index -lt 4; $index++) {
-        $downloadPosition = Get-AbsolutePosition $downloadBars[$index] $Root
-        $downloadRect = $downloadBars[$index].SelectSingleNode('./*[local-name()="rect"]')
-        $incomePosition = Get-AbsolutePosition $incomeBars[$index] $Root
-        Assert-Approx (Get-AbsolutePosition $downloadLabels[$index] $Root)[0] ($downloadPosition[0] + [double]$downloadRect.GetAttribute('width') - 17) '05-regions download label inset'
-        Assert-Approx (Get-AbsolutePosition $incomeLabels[$index] $Root)[0] ($incomePosition[0] + 17) '05-regions income label inset'
+        foreach ($pair in @(@{ Bar = $downloadBars[$index]; Label = $downloadLabels[$index]; Left = $true }, @{ Bar = $incomeBars[$index]; Label = $incomeLabels[$index]; Left = $false })) {
+            $rect = $pair.Bar.SelectSingleNode('./*[local-name()="rect"]')
+            $width = [double]$rect.GetAttribute('width')
+            $barPosition = Get-AbsolutePosition $pair.Bar $Root
+            $labelPosition = Get-AbsolutePosition $pair.Label $Root
+            $text = Get-TextNode $pair.Label
+            $shortBar = $width -lt ((Get-EstimatedTextWidth $pair.Label) + 34)
+            $expectedX = if ($shortBar) {
+                if ($pair.Left) { $barPosition[0] - 12 } else { $barPosition[0] + $width + 12 }
+            } else {
+                if ($pair.Left) { $barPosition[0] + $width - 17 } else { $barPosition[0] + 17 }
+            }
+            Assert-Approx $labelPosition[0] $expectedX '05-regions value label far-end gap or original inset'
+            Assert-Approx $labelPosition[1] ($barPosition[1] + ([double]$rect.GetAttribute('height') / 2)) '05-regions value row center'
+            $expectedAnchor = if ($pair.Left) { 'end' } else { 'start' }
+            if ($text.GetAttribute('text-anchor') -ne $expectedAnchor) { Add-CheckError '05-regions value label anchor is incorrect' }
+            if ($shortBar -and ($text.GetAttribute('fill') -ne '#182230' -or $pair.Label.GetAttribute('data-amda-placement') -ne 'outside')) {
+                Add-CheckError '05-regions short bar values require complete dark external labels'
+            }
+            if (-not $shortBar -and $text.GetAttribute('fill') -ne '#ffffff') {
+                Add-CheckError '05-regions fitting bar values must retain white inside labels'
+            }
+        }
     }
 }
 

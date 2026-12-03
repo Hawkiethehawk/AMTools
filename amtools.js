@@ -127,7 +127,7 @@ function runAMDA(args) {
   const subcommand = args.shift();
   if (!subcommand || subcommand === 'help' || subcommand === '--help') {
     console.log('Usage: amtools amda <analyze|report-data> [options]');
-    console.log('  analyze      Build canonical AMDA analysis JSON');
+    console.log('  analyze      Build canonical AMDA analysis JSON (requires --scope)');
     console.log('  report-data  Build report data from analysis JSON');
     return EXIT.OK;
   }

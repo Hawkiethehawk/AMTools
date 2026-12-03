@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)]
     [string]$InputDir,
 
@@ -12,6 +12,10 @@ $ErrorActionPreference = 'Stop'
 $culture = [System.Globalization.CultureInfo]::InvariantCulture
 $contractPath = Join-Path $PSScriptRoot '..\references\chart-layout-contract.json'
 $contract = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$categoryScopePath = Join-Path $PSScriptRoot '..\..\..\packages\contracts\amdc-category-scope.json'
+$categoryScope = Get-Content -LiteralPath $categoryScopePath -Raw -Encoding UTF8 | ConvertFrom-Json
+$CategoryLabels = @($categoryScope.categories | ForEach-Object { [string]$_.label })
+if ($CategoryLabels.Count -ne 7) { throw 'AMDC 品类契约必须包含七个标签' }
 $fixedHeaderLeft = 50
 $fixedContentTop = 36
 $fixedContentBottom = 932
@@ -418,7 +422,7 @@ function Update-TrendChart {
 
     $dateLabels = @(
         $updatedChildren |
-            Where-Object { $_.InnerText.Trim() -match '^\d{2}/\d{2}$' } |
+            Where-Object { $_.InnerText.Trim() -match '^(?:\d{4}/)?\d{2}/\d{2}$' } |
             Sort-Object { (Get-Translate $_)[0] }
     )
     if ($dateLabels.Count -eq 0) {
@@ -479,16 +483,7 @@ function Update-CategoryChart {
         [void]$Main.RemoveChild($existingBottomBoundary)
         $children = Get-ElementChildren $Main
     }
-    $leftLabels = @(
-        '品类',
-        'Launcher',
-        'PDF阅读器',
-        '休闲',
-        '壁纸',
-        '文件恢复',
-        '杀毒软件、清理',
-        '超休闲'
-    )
+    $leftLabels = @('品类') + $CategoryLabels
     $categoryColumnCenterX = 136.5
     $coverageColumnCenterX = 1354.5
 
@@ -787,8 +782,8 @@ function Update-RegionChart {
     $scaleLabels = @(
         (Get-ElementChildren $Main) |
             Where-Object {
-                $_.InnerText.Trim() -match '^(?:0|10|20|30|35)%$' -and
-                (Get-Translate $_)[1] -gt 250
+                $_.InnerText.Trim() -match '^\d+(?:\.\d+)?%$' -and
+                (Get-Translate $_)[1] -gt 250 -and (Get-Translate $_)[1] -lt 350
             }
     )
     foreach ($scaleLabel in $scaleLabels) {

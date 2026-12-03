@@ -12,6 +12,10 @@ const { aggregateBatchSyncProgress } = require('./history-sync-progress');
 
 const PROJECT_DIR = path.resolve(process.env.AMDC_PROJECT_DIR || process.cwd());
 const REPOSITORY_ROOT = path.resolve(__dirname, '..', '..', '..');
+const CATEGORY_SCOPE = JSON.parse(fs.readFileSync(path.join(REPOSITORY_ROOT, 'packages', 'contracts', 'amdc-category-scope.json'), 'utf-8'));
+const CATEGORY_OPTIONS = CATEGORY_SCOPE.categories.map(category => category.label);
+const CATEGORY_TAG_PATHS = Object.fromEntries(CATEGORY_SCOPE.categories.map(category => [category.label, category.tagPath]));
+const CATEGORY_SCOPE_ID = CATEGORY_SCOPE.scopeId;
 const AMTOOLS_VERSION = (() => {
   try {
     return fs.readFileSync(path.join(REPOSITORY_ROOT, 'VERSION'), 'utf-8').trim() || '未知';
@@ -91,15 +95,6 @@ const AUTH_CHECK_COOLDOWN_HOURS = Number.isFinite(parsedAuthCheckCooldownHours)
   ? Math.max(0, Math.min(24 * 7, parsedAuthCheckCooldownHours))
   : 6;
 const AUTH_CHECK_COOLDOWN_MS = Math.round(AUTH_CHECK_COOLDOWN_HOURS * 60 * 60 * 1000);
-const CATEGORY_OPTIONS = [
-  '超休闲',
-  '休闲',
-  '壁纸',
-  'Launcher',
-  '杀毒软件、清理',
-  '文件恢复',
-  'PDF阅读器',
-];
 const CATEGORY_SET = new Set(CATEGORY_OPTIONS);
 
 function parseTopDepth(value) {
@@ -206,7 +201,10 @@ function validateCategories(value) {
   if (!requested.length) return { ok: true, value: CATEGORY_OPTIONS.slice() };
   const unsupported = requested.filter(label => !CATEGORY_SET.has(label));
   if (unsupported.length) return { ok: false, error: `不支持的采集品类：${unsupported.join('、')}` };
-  return { ok: true, value: requested };
+  if (requested.length !== CATEGORY_OPTIONS.length || requested.some((label, index) => label !== CATEGORY_OPTIONS[index])) {
+    return { ok: false, error: `采集品类必须完整匹配七类范围：${CATEGORY_OPTIONS.join('、')}` };
+  }
+  return { ok: true, value: CATEGORY_OPTIONS.slice() };
 }
 
 function listHistoryRunDirs() {
@@ -461,6 +459,14 @@ function createHistoryRecord(opts) {
     weekAnchor: opts.weekAnchor || '',
     topDepth: opts.topDepth,
     categories: opts.categories || CATEGORY_OPTIONS.slice(),
+    categoryScope: {
+      scopeId: CATEGORY_SCOPE_ID,
+      categories: CATEGORY_SCOPE.categories.map(({ label, tagPath, newLabel }) => ({
+        label, tagPath, newLabel: !!newLabel,
+      })),
+      excludedHistoricalLabels: CATEGORY_SCOPE.excludedHistoricalLabels,
+      historicalPolicy: CATEGORY_SCOPE.historicalPolicy,
+    },
     accounts: opts.accounts || [],
     fresh: !!opts.fresh,
     autoFresh: false,
@@ -3426,6 +3432,14 @@ async function startBatchCollectionRun(opts, requestedAt) {
   const manifest = {
     version: 1,
     batchId,
+    categories: opts.categories.slice(),
+    categoryScope: {
+      scopeId: CATEGORY_SCOPE_ID,
+      categories: CATEGORY_SCOPE.categories
+        .map(({ label, tagPath, newLabel }) => ({ label, tagPath, newLabel: !!newLabel })),
+      excludedHistoricalLabels: CATEGORY_SCOPE.excludedHistoricalLabels,
+      historicalPolicy: CATEGORY_SCOPE.historicalPolicy,
+    },
     skipExcel: !!opts.skipExcel,
     items: histories.map(history => ({
       historyId: history.id,
@@ -5182,13 +5196,7 @@ const PAGE = String.raw`<!doctype html>
             <button class="tool" id="categoriesClear" type="button">清空</button>
           </div>
           <div class="category-options" id="categoryOptions">
-            <label class="category-option"><input type="checkbox" data-category value="超休闲"><span>超休闲</span></label>
-            <label class="category-option"><input type="checkbox" data-category value="休闲"><span>休闲</span></label>
-            <label class="category-option"><input type="checkbox" data-category value="壁纸"><span>壁纸</span></label>
-            <label class="category-option"><input type="checkbox" data-category value="Launcher"><span>Launcher</span></label>
-            <label class="category-option"><input type="checkbox" data-category value="杀毒软件、清理"><span>杀毒软件、清理</span></label>
-            <label class="category-option"><input type="checkbox" data-category value="文件恢复"><span>文件恢复</span></label>
-            <label class="category-option"><input type="checkbox" data-category value="PDF阅读器"><span>PDF阅读器</span></label>
+            ${CATEGORY_SCOPE.categories.map(category => `<label class="category-option"><input type="checkbox" data-category value="${String(category.label).replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"><span>${String(category.label).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</span></label>`).join('')}
           </div>
         </div>
       </div>
@@ -5272,17 +5280,9 @@ const PAGE = String.raw`<!doctype html>
   var pageHistoryClearedAt = 0;
   var SETTINGS_KEY = 'amdc_dashboard_settings_v1';
   var API_HEADERS = { 'X-AMDC-Token': '${DASHBOARD_TOKEN}' };
-  var CATEGORY_OPTIONS = ['超休闲', '休闲', '壁纸', 'Launcher', '杀毒软件、清理', '文件恢复', 'PDF阅读器'];
+  var CATEGORY_OPTIONS = ${JSON.stringify(CATEGORY_OPTIONS)};
   // AMDC 品类页链接：必须保留 domain → 父标签 → 末级标签的完整层级，与采集器 CATS 一致。
-  var CAT_TAG = {
-    '超休闲': '3,126',
-    '休闲': '3,243572',
-    'Launcher': '9,76,243528',
-    '杀毒软件、清理': '9,115,119',
-    '文件恢复': '9,115,243477',
-    'PDF阅读器': '9,243756,244699',
-    '壁纸': '9,76,77'
-  };
+  var CAT_TAG = ${JSON.stringify(CATEGORY_TAG_PATHS)};
   function catUrl(label) {
     var id = CAT_TAG[label];
     return id ? 'https://appmagic.rocks/top-charts/apps?tag=' + id : '';
@@ -5694,6 +5694,11 @@ const PAGE = String.raw`<!doctype html>
       focusSort: 'rank',
       theme: systemDefaultTheme()
     });
+    if (settings.categoryScopeId !== '${CATEGORY_SCOPE_ID}') {
+      settings.categories = CATEGORY_OPTIONS.slice();
+      settings.categoryScopeId = '${CATEGORY_SCOPE_ID}';
+      saveJson(SETTINGS_KEY, settings);
+    }
     if (!settings.accountSelectionVersion) {
       var legacyDefault = ['.amdc-userdata', '.amdc-userdata-b', '.amdc-userdata-c'];
       var selected = Array.isArray(settings.accounts) ? settings.accounts : [];
@@ -5923,6 +5928,7 @@ const PAGE = String.raw`<!doctype html>
       skipExcel: false,
       topDepth: normalizeTopDepth(document.getElementById('topDepthInput') ? document.getElementById('topDepthInput').value : current.topDepth),
       categories: document.querySelectorAll('[data-category]').length ? selectedCategories() : (Array.isArray(current.categories) ? current.categories : CATEGORY_OPTIONS.slice()),
+      categoryScopeId: '${CATEGORY_SCOPE_ID}',
       focusSort: S.sortBy,
       theme: normalizeTheme(document.getElementById('themeModeInput') ? document.getElementById('themeModeInput').value : current.theme)
     };

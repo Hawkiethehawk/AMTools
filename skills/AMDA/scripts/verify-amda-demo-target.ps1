@@ -62,9 +62,13 @@ function Read-DemoPayload {
 
     $savedUpdateNotifier = $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER
     $savedSkillsNotifier = $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER
+    $savedConsoleOutputEncoding = [Console]::OutputEncoding
     try {
         $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER = '1'
         $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = '1'
+        # lark-cli emits UTF-8; a fresh pwsh child decodes native stdout with the ANSI code page
+        # by default on Chinese Windows, which corrupts the payload before ConvertFrom-Json sees it.
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         $raw = & lark-cli docs +fetch --as user --doc $registeredUrl --detail full --doc-format xml
         if ($LASTEXITCODE -ne 0) {
             throw 'Registered AMDA Demo readback failed'
@@ -76,6 +80,7 @@ function Read-DemoPayload {
         else { Remove-Item Env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER -ErrorAction SilentlyContinue }
         if ($null -ne $savedSkillsNotifier) { $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = $savedSkillsNotifier }
         else { Remove-Item Env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER -ErrorAction SilentlyContinue }
+            [Console]::OutputEncoding = $savedConsoleOutputEncoding
     }
 }
 

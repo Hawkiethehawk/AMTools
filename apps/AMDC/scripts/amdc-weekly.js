@@ -24,6 +24,9 @@ const {
 const PROJECT_DIR = path.resolve(process.env.AMDC_PROJECT_DIR || process.cwd());
 const USER_DATA_DIR = path.resolve(PROJECT_DIR, process.env.AMDC_USERDATA_DIR || '.amdc-userdata');
 const APP_ROOT = path.resolve(__dirname, '..');
+const REPOSITORY_ROOT = path.resolve(__dirname, '..', '..', '..');
+const CATEGORY_SCOPE_FILE = path.join(REPOSITORY_ROOT, 'packages', 'contracts', 'amdc-category-scope.json');
+const CATEGORY_SCOPE = JSON.parse(fs.readFileSync(CATEGORY_SCOPE_FILE, 'utf-8'));
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
@@ -84,34 +87,27 @@ function isReleasedWithinThreeMonths(release, weekAnchor) {
   return released >= cutoff && released <= anchor;
 }
 
-const CAT_HYPERCASUAL = u(0x8D85, 0x4F11, 0x95F2);
-const CAT_CASUAL = u(0x4F11, 0x95F2);
-const CAT_ANTIVIRUS_CLEANER = u(0x6740, 0x6BD2, 0x8F6F, 0x4EF6, 0x3001, 0x6E05, 0x7406);
-const CAT_FILE_RECOVERY = u(0x6587, 0x4EF6, 0x6062, 0x590D);
-const CAT_PDF_READER = 'PDF' + u(0x9605, 0x8BFB, 0x5668);
-const CAT_WALLPAPERS = u(0x58C1, 0x7EB8);
+const CATEGORY_OPTIONS = CATEGORY_SCOPE.categories.map(category => category.label);
+const CATS = Object.fromEntries(CATEGORY_SCOPE.categories.map(category => [category.label, category.tagPath]));
 
-const CATS = {
-  [CAT_HYPERCASUAL]: '3,126',
-  [CAT_CASUAL]: '3,243572',
-  [CAT_WALLPAPERS]: '9,76,77',
-  Launcher: '9,76,243528',
-  [CAT_ANTIVIRUS_CLEANER]: '9,115,119',
-  [CAT_FILE_RECOVERY]: '9,115,243477',
-  [CAT_PDF_READER]: '9,243756,244699',
-};
+function requireFixedCategoryScope(values, label) {
+  const unique = [...new Set((Array.isArray(values) ? values : []).map(value => String(value || '').trim()).filter(Boolean))];
+  const unknown = unique.filter(category => !Object.prototype.hasOwnProperty.call(CATS, category));
+  if (unknown.length) throw new Error(`${label} contains unsupported categories: ${unknown.join(', ')}`);
+  if (unique.length !== CATEGORY_OPTIONS.length || unique.some((category, index) => category !== CATEGORY_OPTIONS[index])) {
+    throw new Error(`${label} must exactly match the seven-category scope: ${CATEGORY_OPTIONS.join(', ')}`);
+  }
+  return CATEGORY_OPTIONS.slice();
+}
 
 function selectedCategories() {
-  const fallback = Object.keys(CATS);
+  const fallback = CATEGORY_OPTIONS.slice();
   const raw = String(process.env.AMDC_CATEGORIES || '').trim();
   if (!raw) return fallback;
   let requested;
   try { requested = JSON.parse(raw); } catch { throw new Error('AMDC_CATEGORIES must be a JSON array'); }
   if (!Array.isArray(requested) || !requested.length) throw new Error('AMDC_CATEGORIES must select at least one category');
-  const unique = [...new Set(requested.map(value => String(value)))];
-  const unknown = unique.filter(label => !Object.prototype.hasOwnProperty.call(CATS, label));
-  if (unknown.length) throw new Error(`AMDC_CATEGORIES contains unsupported categories: ${unknown.join(', ')}`);
-  return unique;
+  return requireFixedCategoryScope(requested, 'AMDC_CATEGORIES');
 }
 
 const CAT_ORDER = selectedCategories();
@@ -179,6 +175,25 @@ let TAGS_FULL_PATHS = [
 ].filter(Boolean);
 const CATEGORY_TAG_IDS = [...new Set(CAT_ORDER.map(label => CATS[label])
   .flatMap(tagPath => tagPath.split(',').map(Number).filter(Number.isFinite)))];
+
+function validateCategoryScopeDefinition(value, label) {
+  if (!value || typeof value !== 'object' || value.scopeId !== CATEGORY_SCOPE.scopeId) {
+    throw new Error(`${label} must use ${CATEGORY_SCOPE.scopeId}`);
+  }
+  const categories = Array.isArray(value.categories) ? value.categories : [];
+  if (categories.length !== CATEGORY_SCOPE.categories.length) {
+    throw new Error(`${label} must contain the complete seven-category definition`);
+  }
+  const expected = CATEGORY_SCOPE.categories;
+  categories.forEach((category, index) => {
+    const wanted = expected[index];
+    if (!category || category.label !== wanted.label || String(category.tagPath) !== String(wanted.tagPath)
+      || !!category.newLabel !== !!wanted.newLabel) {
+      throw new Error(`${label} category definition does not match ${wanted.label}`);
+    }
+  });
+  return true;
+}
 
 const MATURE_LIST = ['US','JP','GB','DE','FR','KR','CA','AU','NL','SE','CH','NO','DK','FI','IE','AT','BE','SG','HK','TW','NZ','IL'];
 const EMERGING_LIST = ['IN','BR','ID','PK','NG','MX','PH','VN','EG','BD','TR','TH','RU','UA','IR','ZA','CO','AR','MY','PE','KE','IQ','MA','DZ','UZ','MM'];
@@ -536,6 +551,7 @@ function sameTagDefinition(local, remote) {
   return local.id === remote.id
     && local.name === remote.name
     && local.type === remote.type
+    && local.status === remote.status
     && localParents.length === remoteParents.length
     && localParents.every((id, index) => id === remoteParents[index]);
 }
@@ -601,7 +617,18 @@ async function syncCategoryTagsWithWebsite(token) {
   if (!response.ok) throw new Error(`tags 网站校验失败：HTTP ${response.status || 'network'} ${response.error || ''}`.trim());
 
   const websiteTags = normalizeTags(response.payload);
-  validateTags(websiteTags);
+  const warnings = validateTags(websiteTags, {
+    previousCount: localDict.size,
+    requiredIds: CATEGORY_TAG_IDS,
+    requireActive: true,
+    requireStatus: true,
+  });
+  for (const warning of warnings) {
+    console.warn(`[tags] WARN: ${warning}`);
+    appendRunEvent('warn', 'tags 字典数量减少，必需品类及父链校验通过', {
+      previousCount: localDict.size, currentCount: websiteTags.length,
+    }, true);
+  }
   const websiteDict = new Map(websiteTags.map(tag => [tag.id, tag]));
   const mismatched = CATEGORY_TAG_IDS.filter(id => !sameTagDefinition(localDict.get(id), websiteDict.get(id)));
   if (!mismatched.length) {
@@ -2200,6 +2227,12 @@ function parseBatchManifest() {
   if (!manifest || !Array.isArray(manifest.items) || !manifest.items.length) {
     throw new Error('AMDC_BATCH_MANIFEST must include at least one item');
   }
+  manifest.categories = requireFixedCategoryScope(manifest.categories || CATEGORY_OPTIONS, 'batch categories');
+  manifest.categoryScope = manifest.categoryScope || {
+    scopeId: CATEGORY_SCOPE.scopeId,
+    categories: CATEGORY_SCOPE.categories.map(({ label, tagPath, newLabel }) => ({ label, tagPath, newLabel: !!newLabel })),
+  };
+  validateCategoryScopeDefinition(manifest.categoryScope, 'batch categoryScope');
   manifest.items = manifest.items.map((item, index) => {
     const weekAnchor = requireMondayAnchor(item && item.weekAnchor, `batch.items[${index}].weekAnchor`);
     const historyId = String(item && item.historyId || '').trim();
@@ -2245,6 +2278,13 @@ async function runUnifiedBatch(manifest) {
   writeBatchRunnerState({
     version: 1,
     batchId: manifest.batchId || BATCH_ID,
+    categories: CATEGORY_OPTIONS.slice(),
+    categoryScope: {
+      scopeId: CATEGORY_SCOPE.scopeId,
+      categories: CATEGORY_SCOPE.categories.map(({ label, tagPath, newLabel }) => ({ label, tagPath, newLabel: !!newLabel })),
+      excludedHistoricalLabels: CATEGORY_SCOPE.excludedHistoricalLabels,
+      historicalPolicy: CATEGORY_SCOPE.historicalPolicy,
+    },
     pid: process.pid,
     state: 'starting',
     phase: 'leaderboard',
@@ -2427,12 +2467,19 @@ if (process.env.CHECK_AUTH === '1') {
 } else if (process.env.AMDC_BATCH_MANIFEST) {
   runUnifiedBatch(parseBatchManifest()).catch(error => {
     try {
-      writeBatchRunnerState({
-        state: 'failed',
-        finishedAt: new Date().toISOString(),
-        exitCode: 1,
-        detail: error && error.message ? error.message : String(error),
-      });
+      const state = readBatchRunnerState() || {};
+      if (!batchStopped(state)) {
+        const finishedAt = new Date().toISOString();
+        const detail = error && error.message ? error.message : String(error);
+        const children = (Array.isArray(state.children) ? state.children : []).map(child => {
+          if (!child || ['done', 'failed', 'stopped'].includes(child.state)) return child;
+          return { ...child, state: 'failed', finishedAt, updatedAt: finishedAt, exitCode: 1, detail };
+        });
+        if (writeBatchRunnerState({ state: 'failed', finishedAt, exitCode: 1, detail, children })) {
+          updateRunMeta({ currentStage: 'failed', stageLabel: detail }, true);
+          writeProgress(true);
+        }
+      }
     } catch {}
     console.error('Fatal:', error);
     process.exit(1);

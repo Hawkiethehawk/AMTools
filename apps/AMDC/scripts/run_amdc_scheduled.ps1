@@ -1,10 +1,11 @@
-﻿param(
+param(
   [string]$ProjectDir = (Join-Path $PSScriptRoot '..'),
   [switch]$StartOnly
 )
 
 $ErrorActionPreference = 'Stop'
 $ProjectDir = (Resolve-Path $ProjectDir).Path
+$env:AMDC_POWERSHELL = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LogDir = Join-Path $ProjectDir 'logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null

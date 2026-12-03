@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "1.0",
+  "scopeId": "amdc-appmagic-category-scope-2026-10-28-v1",
+  "effectiveDate": "2026-10-28",
+  "categories": [
+    { "label": "休闲", "tagPath": "3,243572", "historicalLabel": "休闲", "newLabel": false, "fill": "DDEBF7", "font": "1F1F1F" },
+    { "label": "超休闲", "tagPath": "3,126", "historicalLabel": "超休闲", "newLabel": false, "fill": "E2EFDA", "font": "1F1F1F" },
+    { "label": "Customization & Ringtones", "tagPath": "9,244792,115,76", "newLabel": true, "fill": "D9EAD3", "font": "1F1F1F" },
+    { "label": "Antivirus & Security", "tagPath": "9,244792,119", "newLabel": true, "fill": "FFAB91", "font": "6D1B0D" },
+    { "label": "File Management", "tagPath": "9,244792,115,243469", "newLabel": true, "fill": "FFF59D", "font": "5F4B00" },
+    { "label": "PDF Editors & Docusign", "tagPath": "9,244792,27,244699", "newLabel": true, "fill": "E1D5E7", "font": "1F1F1F" },
+    { "label": "Browsers & Search Engines", "tagPath": "9,244792,115,116", "newLabel": true, "fill": "80CBC4", "font": "004D40" }
+  ],
+  "excludedHistoricalLabels": [
+    "壁纸",
+    "Launcher",
+    "杀毒软件、清理",
+    "文件恢复",
+    "PDF阅读器"
+  ],
+  "historicalPolicy": {
+    "unchangedLabels": ["休闲", "超休闲"],
+    "newLabelsUseOnlyCurrentLabelRecords": true,
+    "doNotMapLegacyLabels": true,
+    "preFirstObservedWeeks": "not_collected",
+    "disclosure": "新版标签只统计该标签切换后按当前标签采集的数据；旧标签数据不映射、不并入，也不作为新标签的历史基线。"
+  }
+}

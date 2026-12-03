@@ -72,7 +72,10 @@ async function runStoppedWorkerBarrierTest() {
           AMDC_BATCH_ID: 'batch-test',
           AMDC_BATCH_STATE_FILE: stateFile,
           AMDC_BATCH_EVENT_FILE: eventFile,
-          AMDC_CATEGORIES: JSON.stringify(['PDF阅读器']),
+          AMDC_CATEGORIES: JSON.stringify([
+            '休闲', '超休闲', 'Customization & Ringtones', 'Antivirus & Security',
+            'File Management', 'PDF Editors & Docusign', 'Browsers & Search Engines',
+          ]),
           AMDC_ACCOUNTS: '.amdc-userdata',
           AMDC_NO_OPEN: '1',
         },

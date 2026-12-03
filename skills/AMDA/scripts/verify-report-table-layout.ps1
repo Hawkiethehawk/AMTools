@@ -28,7 +28,7 @@ $tableContracts = @(
         Name = '分品类决策表'
         Headers = @('品类', 'IAA规模层', 'IAP观察层', '收入数据覆盖率', '近期信号')
         Rows = 7
-        AllowAutoWrapColumns = @(5)
+        AllowAutoWrapColumns = @(3, 5)
     },
     [pscustomobject]@{
         Name = '分品类IAA重点国家表'
@@ -69,6 +69,22 @@ function Get-EstimatedNoWrapWidth {
         }
     }
 
+    return $width
+}
+
+function Get-EstimatedDecisionBodyWidth {
+    param([string]$Text)
+
+    # Match the observed 14px Feishu table body and its horizontal cell inset.
+    $width = 32
+    foreach ($character in $Text.ToCharArray()) {
+        if ($character -match '[一-龥\u3000-\u303f\uff01-\uff60\uffe0-\uffe6]') {
+            $width += 14
+        }
+        else {
+            $width += 7
+        }
+    }
     return $width
 }
 
@@ -145,12 +161,18 @@ function Get-ParagraphLines {
 function Test-CellWouldAutoWrap {
     param(
         [System.Xml.XmlElement]$Cell,
-        [int]$ColumnWidth
+        [int]$ColumnWidth,
+        [switch]$DecisionBodyWidth
     )
 
     foreach ($paragraph in @($Cell.SelectNodes('./p'))) {
         foreach ($line in (Get-ParagraphLines $paragraph)) {
-            if ((Get-EstimatedNoWrapWidth $line.Trim()) -gt $ColumnWidth) {
+            $lineWidth = if ($DecisionBodyWidth) {
+                Get-EstimatedDecisionBodyWidth $line.Trim()
+            } else {
+                Get-EstimatedNoWrapWidth $line.Trim()
+            }
+            if ($lineWidth -gt $ColumnWidth) {
                 return $true
             }
         }
@@ -275,7 +297,8 @@ for ($tableIndex = 0; $tableIndex -lt [Math]::Min($tables.Count, $tableContracts
             $needsAutoWrap = $false
             foreach ($row in $bodyRows) {
                 $rowCells = @($row.SelectNodes('./td'))
-                if ($rowCells.Count -eq $expectedColumnCount -and (Test-CellWouldAutoWrap $rowCells[$columnIndex] $actualWidths[$columnIndex])) {
+                $decisionBodyWidth = $tableIndex -eq 2 -and $columnIndex -in @(2, 4)
+                if ($rowCells.Count -eq $expectedColumnCount -and (Test-CellWouldAutoWrap $rowCells[$columnIndex] $actualWidths[$columnIndex] -DecisionBodyWidth:$decisionBodyWidth)) {
                     $needsAutoWrap = $true
                     break
                 }

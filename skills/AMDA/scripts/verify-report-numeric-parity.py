@@ -8,6 +8,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from trend_window import TREND_START, format_tick_dates, select_trend_window
 
 def pct(value):
     return f"{float(value):.1f}%"
@@ -77,14 +78,137 @@ def check_country_chart_geometry(report_data, path, errors):
             errors.append(f"Chart 04-countries.svg {row['name']} must fill 100% of the bar, got {sum(actual)}")
 
 
+def percent_axis(root, defaults, errors, name):
+    try:
+        low = float(root.get("data-amda-axis-min", defaults[0]))
+        high = float(root.get("data-amda-axis-max", defaults[1]))
+    except (ValueError, TypeError):
+        errors.append(f"Chart {name} has an invalid percentage axis")
+        return None
+    if not (math.isfinite(low) and math.isfinite(high) and 0 <= low < high <= 100):
+        errors.append(f"Chart {name} percentage axis must satisfy 0 <= min < max <= 100")
+        return None
+    return low, high
+
+
+def direct_main_children(root):
+    groups = [node for node in root if node.tag.rsplit("}", 1)[-1] == "g"]
+    return list(groups[1])
+
+
+def translate(node):
+    match = re.fullmatch(r"translate\(\s*([-+0-9.eE]+)[,\s]+([-+0-9.eE]+)\s*\)", node.get("transform", ""))
+    return (float(match[1]), float(match[2])) if match else (0.0, 0.0)
+
+
+def leaf_text(node):
+    return "".join(part for text in node.iter() if text.tag.rsplit("}", 1)[-1] == "text" for part in text.itertext()).strip()
+
+
+def check_trend_chart_geometry(report_data, path, errors):
+    root = ET.parse(path).getroot()
+    axis = percent_axis(root, (30, 65), errors, "02-trend.svg")
+    if axis is None:
+        return
+    low, high = axis
+    children = direct_main_children(root)
+    trend = report_data["trend"]
+    dates = trend["dates"]
+    if len(dates) < 2:
+        errors.append("Chart 02-trend.svg requires at least two dates")
+        return
+    if "windowStart" in trend:
+        if leaf_text(children[0]) != "重点分组变化":
+            errors.append("Chart 02-trend.svg title does not match the selected window")
+        if leaf_text(children[1]) != trend["subtitle"]:
+            errors.append("Chart 02-trend.svg subtitle does not match the selected window")
+        date_nodes = [group for group in children if re.fullmatch(r"renderer-date-\d+", group.get("id", ""))]
+        date_nodes.sort(key=lambda group: translate(group)[0])
+        label_count = min(8, len(dates))
+        indices = [math.floor(index * (len(dates) - 1) / (label_count - 1)) for index in range(label_count)]
+        if len(date_nodes) != len(indices):
+            errors.append("Chart 02-trend.svg date label count differs from source")
+        else:
+            for node, index in zip(date_nodes, indices):
+                expected_x = 117.8232 + 1296 * index / (len(dates) - 1)
+                if leaf_text(node) != dates[index] or not math.isclose(translate(node)[0], expected_x, abs_tol=0.02):
+                    errors.append(f"Chart 02-trend.svg date label {index} differs from source")
+    for key, stroke in (("downloadT3", "#2f67e8"), ("incomeUSPlusT1", "#f05a00"), ("coverage", "#0f766e")):
+        lines = [node for group in children for node in group
+                 if node.tag.rsplit("}", 1)[-1] == "path" and node.get("stroke") == stroke
+                 and math.isclose(translate(group)[0], 117.8232, abs_tol=0.02)
+                 and math.isclose(translate(group)[1], 308.7823, abs_tol=0.02)]
+        if len(lines) != 1:
+            errors.append(f"Chart 02-trend.svg must contain one curve for {key}")
+            continue
+        actual = [(float(x), float(y)) for x, y in re.findall(r"[ML]\s*([-+0-9.eE]+)\s+([-+0-9.eE]+)", lines[0].get("d", ""))]
+        values = report_data["trend"][key]
+        if len(actual) != len(values):
+            errors.append(f"Chart 02-trend.svg {key} point count differs from source")
+            continue
+        for index, ((x, y), value) in enumerate(zip(actual, values)):
+            expected_x = 1296 * index / (len(values) - 1)
+            expected_y = 425.52 * (high - float(value)) / (high - low)
+            if not (low <= float(value) <= high and math.isclose(x, expected_x, abs_tol=0.02) and math.isclose(y, expected_y, abs_tol=0.02)):
+                errors.append(f"Chart 02-trend.svg {key} point {index} does not match source or axis")
+    labels = [group for group in children if re.fullmatch(r"\d+(?:\.\d+)?", leaf_text(group)) and translate(group)[0] < 117.8232]
+    labels.sort(key=lambda node: translate(node)[1], reverse=True)
+    expected = [low + index * (high - low) / 7 for index in range(8)]
+    if len(labels) != 8 or any(not math.isclose(float(leaf_text(node)), value, abs_tol=0.06) for node, value in zip(labels, expected)):
+        errors.append("Chart 02-trend.svg tick labels disagree with its percentage axis")
+
+
+def check_regions_chart_geometry(report_data, path, errors):
+    root = ET.parse(path).getroot()
+    axis = percent_axis(root, (0, 35), errors, "05-regions.svg")
+    if axis is None:
+        return
+    low, high = axis
+    if low != 0:
+        errors.append("Chart 05-regions.svg bars must start at zero")
+    children = direct_main_children(root)
+    for key, fill in (("download", "#2f67e8"), ("income", "#f05a00")):
+        bars = [(group, node) for group in children for node in group if node.tag.rsplit("}", 1)[-1] == "rect" and node.get("fill") == fill and node.get("height") == "48.4"]
+        bars.sort(key=lambda pair: translate(pair[0])[1])
+        rows = report_data["regions"]["rows"]
+        if len(bars) != len(rows):
+            errors.append(f"Chart 05-regions.svg {key} bar count differs from source")
+            continue
+        for (group, rect), row in zip(bars, rows):
+            value = float(row[key])
+            expected_width = 572.25 * value / high
+            if not (0 <= value <= high and math.isclose(float(rect.get("width")), expected_width, abs_tol=0.02)):
+                errors.append(f"Chart 05-regions.svg {row['name']} {key} width disagrees with source or axis")
+        labels = [float(leaf_text(group)[:-1]) for group in children if re.fullmatch(r"\d+(?:\.\d+)?%", leaf_text(group)) and translate(group)[1] < 350 and (translate(group)[0] < 800) == (key == "download")]
+        expected = [high * ratio / 35 for ratio in (0, 10, 20, 30, 35)]
+        if len(labels) != 5 or any(not math.isclose(value, target, abs_tol=0.06) for value, target in zip(sorted(labels), expected)):
+            errors.append(f"Chart 05-regions.svg {key} tick labels disagree with its percentage axis")
+
+
 def check_analysis_to_report_data(analysis, report_data, errors):
     for side in ("download", "income"):
         for group in ("US", "T1", "T2", "T3"):
             close(f"report-data.global.{side}.{group}", report_data["global"][side][group], analysis["global"][side][group], errors)
 
+    expected_trend = analysis["trend"]
+    if "windowStart" in report_data["trend"]:
+        try:
+            if report_data["trend"]["windowStart"] != TREND_START.isoformat():
+                raise ValueError("unexpected trend window start")
+            trend_dates, expected_trend = select_trend_window(analysis["trend"])
+            expected_dates = format_tick_dates(trend_dates)
+            if report_data["trend"]["dates"] != expected_dates:
+                errors.append("report-data.trend.dates differ from the approved date window")
+            subtitle = f"{trend_dates[0].isoformat()}至{trend_dates[-1].isoformat()}·按周统计·单位：%"
+            if report_data["trend"]["subtitle"] != subtitle:
+                errors.append("report-data.trend.subtitle differs from the approved date window")
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append(f"Invalid trend date window: {exc}")
+            expected_trend = {key: [] for key in ("downloadT3", "incomeUSPlusT1", "coverage")}
+
     for key in ("downloadT3", "incomeUSPlusT1", "coverage"):
         actual = report_data["trend"][key]
-        expected = analysis["trend"][key]
+        expected = expected_trend[key]
         if len(actual) != len(expected):
             errors.append(f"report-data.trend.{key}: length={len(actual)}, expected={len(expected)}")
             continue
@@ -193,6 +317,10 @@ def check_chart_values(analysis, report_data, charts_dir, errors):
         if name == "04-countries.svg":
             check_country_chart_geometry(report_data, path, errors)
             continue
+        if name == "02-trend.svg":
+            check_trend_chart_geometry(report_data, path, errors)
+        if name == "05-regions.svg":
+            check_regions_chart_geometry(report_data, path, errors)
         text = chart_text(path)
         for value in values:
             tokens = chart_tokens(value)
@@ -206,12 +334,15 @@ def main():
     parser.add_argument("--report-data", required=True)
     parser.add_argument("--demo", required=True)
     parser.add_argument("--charts-dir", required=True)
+    parser.add_argument("--require-trend-window", action="store_true")
     args = parser.parse_args()
 
     analysis = json.loads(Path(args.analysis).read_text(encoding="utf-8"))
     report_data = json.loads(Path(args.report_data).read_text(encoding="utf-8"))
     demo_content = read_document_content(args.demo)
     errors = []
+    if args.require_trend_window and "windowStart" not in report_data.get("trend", {}):
+        errors.append("report-data.trend.windowStart is required for newly generated reports")
     check_analysis_to_report_data(analysis, report_data, errors)
     check_demo_tables(analysis, demo_content, errors)
     check_chart_values(analysis, report_data, args.charts_dir, errors)
