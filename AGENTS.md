@@ -281,10 +281,11 @@
 - 执行原则：
   > 先理解，再实现。先查代码，再问用户。能自行可靠确定的，不问；低影响的不确定性，可以合理假设；高影响的不确定性，必须确认。
 
-## 15. AMDA 定时阶段与 Codex worker
+## 15. AMDA 定时阶段与通用 Worker 适配层
 
-- AMDA 定时阶段的 worker 使用 Codex CLI 一次性执行（`codex exec --cd <AMDA 目录> --output-last-message <最终消息文件> -`，提示词以 UTF-8 标准输入传入）；`run_amda_after_amdc.ps1` 仍是闸门、正式发布、通知与状态文件的唯一所有者，worker 只负责内容阶段。
-- worker 的最终消息只取自 `--output-last-message` 指定的 `<BatchId>.last-message.md` 文件，运行日志不得作为完成消息；每次重试前移除旧最终消息，退出码为 0 但消息缺失或为空仍判失败；`AMDA_AUTOMATION_DEMO_READY`、`AMDA_FORMAL_COVER_OK` 等标记契约不得改动。
+- AMDA 定时阶段的 worker 通过独立适配层 `apps/AMDC/scripts/amda-worker-adapter.ps1` 统一调度，原生支持 `agy`、`codex`、`omp` 及扩展注册（选择优先级：`-Worker` 参数 > `AMDA_WORKER` 环境变量 > `amdc-config.json` 中 `amda.worker` > `auto` 按 `agy → omp → codex` 探测；显式指定不可用时直接报错，禁止静默回退）；`run_amda_after_amdc.ps1` 仍是闸门、正式发布、通知与状态文件的唯一所有者，worker 只负责内容阶段。
+- 启动 worker 前，`run_amda_after_amdc.ps1` 先调用确定性前置脚本 `skills/AMDA/scripts/prepare-amda-batch.ps1` 限并发导出全量合规周表、拉取正式基线并生成漂移/分析/图表产物；全套只读校验可通过 `skills/AMDA/scripts/run-amda-validators.ps1` 并发拉起独立干净子进程完成。
+- worker 的最终消息只取自各 CLI 契约化结构输出（`agy` 单 JSON `status == "SUCCESS"` 的 `response`、`omp` 关闭 stdin 后 NDJSON 末个 `agent_end` 的最后一条 `assistant` 文本且 `stopReason` 非错误态、`codex` UTF-8 stdin 后的 `<BatchId>.last-message.md`），标准错误与运行日志不得作为完成消息；每次重试前移除旧最终消息与旧结果文件，退出码为 0 但消息缺失或为空仍判失败；`AMDA_AUTOMATION_DEMO_READY`、`AMDA_FORMAL_COVER_OK` 等标记契约不得改动。
 - Windows 捕获陷阱：PowerShell 以 `[Console]::OutputEncoding` 解码原生命令输出，中文 Windows 默认 ANSI 码页（936），会把 UTF-8 的 `lark-cli` JSON 写坏，表现为“回读失败 N 次”而 `lark-cli` 自身退出码为 0。凡捕获原生命令输出再解析的脚本，必须在捕获处显式设置 UTF-8 并在结束后恢复；当前覆盖 `run_amda_after_amdc.ps1`、`publish-formal-from-demo.ps1`、`verify-amda-demo-target.ps1`、`verify-amda-existing-demo.ps1` 四处，新增同类脚本必须同样处理。
 - 同一位置反复失败是确定性缺陷而非抖动：先用调用方的原始参数单独复现并统计通过次数，0/N 即确定为确定性；加大重试次数不能解决解码错配。
 - `lark-cli` 检测到 Hermes 上下文后拒绝工作，必须先绑定：`lark-cli config bind --source hermes --identity <preset>`；绑定会覆盖已有绑定并锁定身份策略，必须由用户确认意图与身份预设，AMDA 读取个人资源需要 `user-default`。授权只使用显式 scope 列表，不得使用 `--recommend`（会附带任务、会议、企业邮箱等无关权限）；授权链接原样交给用户在其本人浏览器完成，不得重启授权流程。

@@ -53,6 +53,7 @@
     "scripts/postinstall.js",
     "scripts/progress-server.js",
     "scripts/run_amda_after_amdc.ps1",
+    "scripts/amda-worker-adapter.ps1",
     "scripts/assets/amtools-wordmark.png",
     "scripts/assets/fonts/",
     "scripts/dashboard_contract_test.js",

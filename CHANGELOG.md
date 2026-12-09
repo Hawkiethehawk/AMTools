@@ -2,6 +2,20 @@
 
 所有AMTools重要变更统一记录在此文件中。AMDC和AMDA不再维护独立版本。
 
+## [1.1.0] - 2026-12-09
+
+### 变更
+
+- **通用 AMDA Worker 适配层**：新增 `apps/AMDC/scripts/amda-worker-adapter.ps1` 并接入 `run_amda_after_amdc.ps1`，原生支持 `agy`、`codex`、`omp` 及 `Register-AmdaWorkerProvider` 扩展注册；配置优先级为 `-Worker` > `AMDA_WORKER` > `amdc-config.json`（`amda.worker`）> `auto`（`agy → omp → codex`），显式指定不可用时直接报错禁止静默回退；保留 `-AgyModel`/`-CodexModel` 参数别名兼容，修复 0 字节 `.last-message.md` 在 PowerShell 中触发的 Null 异常，加固 `omp` 启动关闭 stdin 防挂起及 Windows Node `.cmd` 垫片直连解析（避免含 `&` 等元字符的 URL 被 `cmd.exe` 截断）。
+- **确定性前置准备与并发隔离校验**：新增 `skills/AMDA/scripts/prepare-amda-batch.ps1`（限并发导出全量合规周表、并发拉取正式基线、429/`Retry-After` 退避重试、保留基线并执行漂移/分析/报告数据/图表渲染）与 `skills/AMDA/scripts/run-amda-validators.ps1`（保持每个 PowerShell/Python 校验器在独立干净子进程中并发执行）。
+- **发布与图表校验性能优化**：`publish-formal-from-demo.ps1` 与 `verify-amda-existing-demo.ps1` 接入并发独立子进程校验、3 并发独立画板更新/预览与 `LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1`，发布器增加 `Test-FormalBlockUnchanged` 跳过字节未变更的顶层块；`verify-chart-layout.ps1` 增加节点绝对坐标与子元素引用缓存；`deploy.ps1` 同步注册 `.claude` / `.agents` / `.codex` 三处 AMDA Skill 链接；同步更新 `AGENTS.md` 与 `skills/AMDA/SKILL.md`；修复 `verify-amda-existing-demo.test.ps1` 遗漏 `category-language` 导致的既有基线断言失败。
+
+### 验证
+
+- 新增及更新测试全绿：`amda-worker-adapter.test.ps1`、`amda-demo-ready-gate.test.ps1`、`amda-verification-only.test.ps1`、`prepare-amda-batch.test.ps1`（含 `&` 查询参数 URL 与 429 重试）、`run-amda-validators.test.ps1`、`publish-formal-gates.test.ps1`（182 项断言）、`verify-amda-existing-demo.test.ps1`、`npm --prefix apps/AMDC run syntax`（14 份 PowerShell + 全部 JS）与 `npm --prefix apps/AMDC run test:contract`。
+- 同尺性能实测（`20261209-000040-3d14` 产物）：9 项独立子进程校验串行 `17,317 ms` → 并发 `P50 = 5,407 ms`（`P95 = 5,604 ms`，提速 `3.20×`）；`verify-chart-layout.ps1` 3 轮预热 + 7 轮 A/B 交替 `P50` 由 `2,574 ms` 降至 `2,245 ms`（`-12.8%`）。
+- 实机验证：`deploy.ps1` 注册 `~\.agents\skills\AMDA` 及 `20261209-000040-3d14` 批次经 `agy` 全链重跑与正式文档发布三项证据（`revision_id` `176 → 208`、`formal-after-cover` 回读、`result.json` `demoDeleted=true`）通过；`amda-worker-adapter.ps1` 实机探测命中本机 `agy`/`omp`/`codex`。
+
 ## [1.0.1] - 2026-10-30
 
 版本格式迁移：由两级 `1.0` 改为三级 `1.0.1`，对齐 version-manager 2026-10-30 起的规则（纯修复 / 维护性改动递增修订号）。此前 `VERSION` 停留在两级 `1.0`，与已存在的 `v1.0.0` 标签不一致，本次一并修正。

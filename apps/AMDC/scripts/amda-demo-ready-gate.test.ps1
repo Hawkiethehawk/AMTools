@@ -62,14 +62,15 @@ function Write-State([string]$Status, [string]$Detail) { $script:actualStatus = 
 function Write-TriggerLog([string]$Message) { }
 $LastMessageFile = 'last-message-fixture'
 $PreParityResultFile = 'parity-fixture'
-$CodexLogFile = 'worker-fixture'
+$WorkerLogFile = 'worker-fixture'
+$workerSelection = [pscustomobject]@{ Worker = 'agy' }
 $FormalPublisherLogFile = 'publisher-fixture'
 $formalCoverPassed = $false
 foreach ($case in @(
     @{ Exit=0; Ready=$false; Trend=$false; Parity=$false; Expected='*standalone Demo-ready*' },
     @{ Exit=0; Ready=$true; Trend=$false; Parity=$false; Expected='*Trend window numeric gate failed*' },
     @{ Exit=0; Ready=$true; Trend=$true; Parity=$false; Expected='*Formal parity gate failed*' },
-    @{ Exit=7; Ready=$false; Trend=$false; Parity=$false; Expected='*Codex exit code 7*' }
+    @{ Exit=7; Ready=$false; Trend=$false; Parity=$false; Expected='*Worker (agy) exit code 7*' }
 )) {
     $exitCode = $case.Exit
     $demoReady = $case.Ready

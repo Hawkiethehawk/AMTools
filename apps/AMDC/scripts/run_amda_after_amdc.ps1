@@ -13,7 +13,11 @@ param(
   [string]$AmdcProjectDir = (Join-Path $PSScriptRoot '..'),
   [string]$AmdaProjectDir = (Join-Path $PSScriptRoot '..\..\..\skills\AMDA'),
   [string]$ConfigFile = '',
-  [string]$CodexModel = '',
+  [string]$Worker = '',
+  [Alias('AgyModel', 'CodexModel')]
+  [string]$WorkerModel = '',
+  [int]$WorkerTimeoutSeconds = 0,
+  [switch]$SkipBatchPrepare,
   [switch]$DemoOnly,
   [switch]$VerificationOnly,
   [switch]$PublishedResultOnly,
@@ -23,6 +27,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'amda-worker-adapter.ps1')
 
 function Resolve-Directory([string]$PathValue, [string]$Label) {
   if (-not (Test-Path -LiteralPath $PathValue -PathType Container)) {
@@ -65,13 +70,17 @@ New-Item -ItemType Directory -Force -Path $TriggerDir | Out-Null
 $LogFile = Join-Path $LogDir 'amda-update.log'
 $StateFile = Join-Path $TriggerDir "$BatchId.json"
 $PromptFile = Join-Path $TriggerDir "$BatchId.prompt.txt"
-$CodexLogFile = Join-Path $TriggerDir "$BatchId.codex.log"
+$WorkerLogFile = Join-Path $TriggerDir "$BatchId.worker.log"
+$WorkerResultFile = Join-Path $TriggerDir "$BatchId.worker-result.json"
+$PrepareLogFile = Join-Path $TriggerDir "$BatchId.prepare.log"
 $LastMessageFile = Join-Path $TriggerDir "$BatchId.last-message.md"
 $DemoRegistryFile = Join-Path $TriggerDir "$BatchId.demo.json"
 $FormalParityScript = Join-Path $AmdaProjectDir 'scripts\verify-formal-parity.ps1'
 $DemoTargetVerifier = Join-Path $AmdaProjectDir 'scripts\verify-amda-demo-target.ps1'
 $ExistingDemoAuditor = Join-Path $AmdaProjectDir 'scripts\verify-amda-existing-demo.ps1'
 $FormalPublisher = Join-Path $AmdaProjectDir 'scripts\publish-formal-from-demo.ps1'
+$BatchPreparer = Join-Path $AmdaProjectDir 'scripts\prepare-amda-batch.ps1'
+$BatchValidatorRunner = Join-Path $AmdaProjectDir 'scripts\run-amda-validators.ps1'
 $FormalReadbackFile = Join-Path $AmdaProjectDir "output\charts\formal-readback-$BatchId.json"
 $CollectionScopeFile = Join-Path $AmdaProjectDir "output\charts\collection-scope-$BatchId.json"
 $DemoCandidateFile = Join-Path $AmdaProjectDir "output\charts\demo-content-$BatchId.xml"
@@ -404,10 +413,10 @@ try {
       -BatchId $BatchId `
       -ExpectedTitle $auditTitle `
       -RegistryFile $DemoRegistryFile `
-      -AmdaProjectDir $AmdaProjectDir *> $CodexLogFile
+      -AmdaProjectDir $AmdaProjectDir *> $WorkerLogFile
     $auditExitCode = $LASTEXITCODE
-    $auditText = if (Test-Path -LiteralPath $CodexLogFile -PathType Leaf) {
-      Get-Content -LiteralPath $CodexLogFile -Raw -Encoding UTF8
+    $auditText = if (Test-Path -LiteralPath $WorkerLogFile -PathType Leaf) {
+      Get-Content -LiteralPath $WorkerLogFile -Raw -Encoding UTF8
     } else { '' }
 
     if ($auditExitCode -eq 0 -and $auditText -match 'AMDA_EXISTING_DEMO_AUDIT: PASS') {
@@ -433,6 +442,72 @@ try {
   }
 
   $CollectionScope = Write-CollectionScope
+  $workerSelection = Resolve-AmdaWorkerConfig -Worker $Worker -WorkerModel $WorkerModel -ConfigFile $ConfigFile
+  $WorkerLogFile = Join-Path $TriggerDir "$BatchId.$($workerSelection.Worker).log"
+  $WorkerResultFile = Join-Path $TriggerDir "$BatchId.$($workerSelection.ResultExtension)"
+  $runKind = if ($VerificationOnly) { 'verification-only recovery' } else { 'Demo update' }
+
+  if ($DryRun) {
+    Write-State 'dry_run' "Trigger parameters and paths validated (worker=$($workerSelection.Worker)); the AMDA worker was not started"
+    Write-TriggerLog "DryRun completed (worker=$($workerSelection.Worker)); the AMDA worker was not started"
+    exit 0
+  }
+
+  Write-State 'started' "AMDA $runKind started ($($workerSelection.Worker) worker); source is fixed to scheduled"
+  Write-TriggerLog "Starting AMDA $runKind`: batch $BatchId, collection week $WeekAnchor, worker=$($workerSelection.Worker) (source=$($workerSelection.Source))"
+
+  $batchPrepared = $false
+  $batchPrepareSummary = ''
+  if (-not $SkipBatchPrepare -and (Test-Path -LiteralPath $BatchPreparer -PathType Leaf)) {
+    $prepareArguments = @(
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $BatchPreparer,
+      '-BatchId', $BatchId,
+      '-WeekAnchor', $WeekAnchor,
+      '-CollectionScopeFile', $CollectionScopeFile,
+      '-AmdaProjectDir', $AmdaProjectDir
+    )
+    if (-not [string]::IsNullOrWhiteSpace($FormalDocumentUrl)) {
+      $prepareArguments += @('-FormalDocumentUrl', $FormalDocumentUrl)
+    }
+    $previousPrepareConsole = [Console]::OutputEncoding
+    $previousPrepareOutput = $OutputEncoding
+    try {
+      [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      & $PowerShellPath @prepareArguments *> $PrepareLogFile
+      $prepareExitCode = $LASTEXITCODE
+    } finally {
+      [Console]::OutputEncoding = $previousPrepareConsole
+      $OutputEncoding = $previousPrepareOutput
+    }
+    $prepareText = if (Test-Path -LiteralPath $PrepareLogFile -PathType Leaf) {
+      [System.IO.File]::ReadAllText($PrepareLogFile, [System.Text.UTF8Encoding]::new($false))
+    } else { '' }
+    if ($prepareExitCode -ne 0 -or $prepareText -notmatch 'AMDA_BATCH_PREPARE: PASS[^\r\n]*') {
+      throw "Deterministic AMDA batch preparation failed with exit code $prepareExitCode; see $PrepareLogFile"
+    }
+    $batchPrepared = $true
+    $batchPrepareSummary = $Matches[0]
+    Write-TriggerLog "Deterministic AMDA batch preparation completed: $batchPrepareSummary"
+  }
+
+  $preFlightNote = if ($batchPrepared) {
+@"
+
+PRE-COMPUTED DETERMINISTIC ARTIFACTS READY ($batchPrepareSummary):
+- The parent trigger ALREADY verified the target weekly sheet ($WeekAnchor), exported all qualifying visible sheets to $AmdaProjectDir\output\charts\all-sheets-csv.json, preserved $AmdaProjectDir\output\charts\source-baseline-$BatchId.json, fetched $FormalReadbackFile, ran verify-source-drift.py ($AmdaProjectDir\output\charts\source-drift-$BatchId.json), ran analyze-amda.py ($AnalysisFile), ran prepare-report-data.py ($ReportDataFile), and rendered + layout-verified all five SVGs (01-global.svg .. 05-regions.svg).
+- Do NOT re-export all 41+ weekly sheets or re-run analyze-amda.py / prepare-report-data.py / render-market-charts.ps1 unless you detect a concrete defect in these existing artifacts. Inspect source-drift-$BatchId.json, analysis-$BatchId.json, and report-data-$BatchId.json directly, build/refine $DemoCandidateFile (you may start from scripts/build-amda-demo.py), and use the fast parallel isolated validator runner below.
+"@
+  } else { '' }
+
+  $fastValidatorNote = if (Test-Path -LiteralPath $BatchValidatorRunner -PathType Leaf) {
+@"
+- FAST PARALLEL VALIDATION: You may run all isolated fresh-child validators concurrently in one call via:
+  & "$PowerShellPath" -NoProfile -ExecutionPolicy Bypass -File "$BatchValidatorRunner" -Mode PreWrite -ContentFile "$DemoCandidateFile" -ExpectedTitle "$DemoTitle" -FormalReadbackFile "$FormalReadbackFile" -AnalysisFile "$AnalysisFile" -ReportDataFile "$ReportDataFile" -ChartsDir "$AmdaProjectDir\output\charts" -RequireTrendWindow
+  (and -Mode PostWrite with -ContentFile "$DemoAfterFile" after writing the Demo). Each validator still runs in its own clean child process with independent exit-code and PASS-marker verification.
+"@
+  } else { '' }
+
   $publicationInstruction = if ($DemoOnly) {
     'The parent will retain the Demo and will not publish the formal document or send notifications.'
   } else {
@@ -457,7 +532,7 @@ Hard boundaries for this run:
 0. If 'Verification-only recovery' is True, this is a read-only clean-audit round for an existing completed Demo. The registry and populated Demo must already exist. Do not create a document, write or update any Demo block, regenerate data/tables/charts, or send notifications. Validate the registered target without -RequireEmpty, refresh the full API readback, run all validators against existing artifacts, re-export and inspect the five whiteboard previews, and return the final marker only if this round has no failed command or tool call. This rule overrides every create/write instruction below.
    - Feishu operations are available through the locally installed lark-cli, not only through separately listed MCP tools. Before declaring an interface unavailable, run 'lark-cli skills read lark-doc', 'lark-cli skills read lark-sheets', and 'lark-cli skills read lark-whiteboard', and follow the relevant CLI skill instructions. Check the actual command result and report any authentication, permission, or interface error without exposing credentials or private URLs; do not change the CLI identity or authorization.
    - Start with a read-only 'lark-cli sheets +workbook-info' for the configured workbook using the existing user identity. Verify the target weekly sheet as specified below before creating the Demo. The parent has already set this batch state to 'started'; that state, an absent Demo registry, and not-yet-created analysis artifacts are normal starting conditions, not reasons to stop. If the metadata call succeeds, continue the workflow; if it fails, report the actual sanitized error. Inspect only this batch's artifacts and required fixed files, without listing the complete charts directory or installing packages merely to check their versions.
-1. This is the unattended scheduled path. After the target weekly sheet has been verified, create exactly one new Demo draft in the root of My Library for a new AMDC batch. During this Codex stage do not overwrite, delete, or modify the formal market analysis document. After the Demo write, full API readback, all validators, and all five visible whiteboard checks pass, end the final response with the exact marker AMDA_AUTOMATION_DEMO_READY. $publicationInstruction Do not cover the formal document or delete the Demo yourself.
+1. This is the unattended scheduled path. After the target weekly sheet has been verified, create exactly one new Demo draft in the root of My Library for a new AMDC batch. During this worker stage do not overwrite, delete, or modify the formal market analysis document. After the Demo write, full API readback, all validators, and all five visible whiteboard checks pass, end the final response with the exact marker AMDA_AUTOMATION_DEMO_READY. $publicationInstruction Do not cover the formal document or delete the Demo yourself.
    - The Demo title must be exactly: $DemoTitle (format AM-Demo-yyyyMMdd, using the scheduled run date)
    - The Demo registry file is: $DemoRegistryFile
    - The registry JSON must use exactly the keys 'batch', 'title', and 'url'. Write the created Demo URL to 'url'; never use 'demo_url', 'document_url', or another alias.
@@ -505,70 +580,31 @@ Hard boundaries for this run:
 8. This unattended run must not modify repository source, Skill instructions, references, templates, generators, validators, or tests. Validator failure is evidence to stop the run and report the exact mismatch; it is never permission to patch the validator or relax a contract. Runtime writes remain limited to $AmdaProjectDir\output\charts and the batch files under $TriggerDir. Do not create, update, pause, or remove scheduled tasks, and do not write long-term memory.
 9. Do not spawn or delegate sub-agents, threads, or isolated writer tasks. The unattended worker process must perform the single registered Demo write and all readback checks itself.
 
-If the Demo can be completed, run the AMDA data, chart, table, API readback, and scheduled visual checks, then report the Demo location and verified results. Do not wait for user confirmation or perform formal publication in this Codex stage.
+If the Demo can be completed, run the AMDA data, chart, table, API readback, and scheduled visual checks, then report the Demo location and verified results. Do not wait for user confirmation or perform formal publication in this worker stage.
+$preFlightNote
+$fastValidatorNote
 "@
 
-  Set-Content -LiteralPath $PromptFile -Value $prompt -Encoding UTF8
+  [IO.File]::WriteAllText($PromptFile, $prompt, [Text.UTF8Encoding]::new($false))
   if ($DemoOnly) {
     $prompt += "
 EXECUTION SCOPE OVERRIDE: This is a Demo-only run explicitly authorized by the user. The parent will NOT publish the formal document or delete the Demo. Keep the formal document strictly read-only, retain the registered Demo, send no notifications, and return AMDA_AUTOMATION_DEMO_READY only after all Demo checks pass.
 "
-  }
-  if ($DemoOnly) { [IO.File]::WriteAllText($PromptFile, $prompt, [Text.UTF8Encoding]::new($false)) }
-  $runKind = if ($VerificationOnly) { 'verification-only recovery' } else { 'Demo update' }
-  Write-State 'started' "AMDA $runKind started (Codex worker); source is fixed to scheduled"
-  Write-TriggerLog "Starting AMDA $runKind`: batch $BatchId, collection week $WeekAnchor"
-
-  if ($DryRun) {
-    Write-State 'dry_run' 'Trigger parameters and paths validated; the AMDA worker was not started'
-    Write-TriggerLog 'DryRun completed; the AMDA worker was not started'
-    exit 0
+    [IO.File]::WriteAllText($PromptFile, $prompt, [Text.UTF8Encoding]::new($false))
   }
 
-  # Run the installed Codex CLI without relying on an interactive-shell alias.
-  $codex = $null
-  $codexCandidates = @(
-    (Join-Path $env:APPDATA 'npm\codex.cmd'),
-    $(Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source),
-    $(Get-Command codex.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
-  )
-  foreach ($candidate in $codexCandidates) {
-    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
-      $codex = $candidate
-      break
-    }
-  }
-  if (-not $codex) { throw 'Codex CLI executable is not available; install or repair the local Codex CLI.' }
-  $arguments = @(
-    'exec',
-    '--dangerously-bypass-approvals-and-sandbox',
-    '--cd', $AmdaProjectDir,
-    '--color', 'never',
-    '--output-last-message', $LastMessageFile
-  )
-  if (-not [string]::IsNullOrWhiteSpace($CodexModel)) {
-    $arguments += @('--model', $CodexModel.Trim())
-  }
-  $arguments += '-'
-  # A retry must never consume a successful final message from an earlier attempt.
-  if (Test-Path -LiteralPath $LastMessageFile) { Remove-Item -LiteralPath $LastMessageFile -Force }
-  $previousConsoleOutputEncoding = [Console]::OutputEncoding
-  $previousOutputEncoding = $OutputEncoding
-  try {
-    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    Get-Content -LiteralPath $PromptFile -Raw -Encoding UTF8 | & $codex @arguments *> $CodexLogFile
-    $exitCode = $LASTEXITCODE
-  } finally {
-    [Console]::OutputEncoding = $previousConsoleOutputEncoding
-    $OutputEncoding = $previousOutputEncoding
-  }
-  $finalMessage = if (Test-Path -LiteralPath $LastMessageFile -PathType Leaf) {
-    (Get-Content -LiteralPath $LastMessageFile -Raw -Encoding UTF8).Trim()
-  } else { '' }
-  if ($exitCode -eq 0 -and [string]::IsNullOrWhiteSpace($finalMessage)) {
-    throw 'Codex exited successfully without a final-message file; AMDA completion is not verified.'
-  }
+  # Run the resolved universal AMDA worker CLI (agy, codex, omp, or registered provider).
+  $workerResult = Invoke-AmdaWorker `
+    -Selection $workerSelection `
+    -PromptFile $PromptFile `
+    -AmdaProjectDir $AmdaProjectDir `
+    -AmdcProjectDir $AmdcProjectDir `
+    -LastMessageFile $LastMessageFile `
+    -LogFile $WorkerLogFile `
+    -ResultFile $WorkerResultFile `
+    -TimeoutSeconds $WorkerTimeoutSeconds
+  $exitCode = $workerResult.ExitCode
+  $finalMessage = $workerResult.FinalMessage
 
   $preFormalParityPassed = $false
   $demoReady = Test-DemoReadyMessage $finalMessage
@@ -625,11 +661,13 @@ EXECUTION SCOPE OVERRIDE: This is a Demo-only run explicitly authorized by the u
   }
 
   if ($exitCode -ne 0) {
-    Write-State 'failed' "Codex exit code $exitCode"
-    Write-TriggerLog "AMDA update failed: Codex exit code $exitCode; see $CodexLogFile"
+    $workerLabel = if ($null -ne $workerSelection -and -not [string]::IsNullOrWhiteSpace([string]$workerSelection.Worker)) { [string]$workerSelection.Worker } else { 'worker' }
+    Write-State 'failed' "Worker ($workerLabel) exit code $exitCode"
+    Write-TriggerLog "AMDA update failed: Worker ($workerLabel) exit code $exitCode; see $WorkerLogFile"
     $event = 'amda_update_failed'
   } elseif (-not $demoReady) {
-    Write-State 'failed' 'Codex completed without the required standalone Demo-ready verification marker; see the worker final message for the reason'
+    $workerLabel = if ($null -ne $workerSelection -and -not [string]::IsNullOrWhiteSpace([string]$workerSelection.Worker)) { [string]$workerSelection.Worker } else { 'worker' }
+    Write-State 'failed' "Worker ($workerLabel) completed without the required standalone Demo-ready verification marker; see the worker final message for the reason"
     Write-TriggerLog "AMDA update failed: required standalone Demo-ready marker is missing; see $LastMessageFile"
     $event = 'amda_update_failed'
   } elseif (-not $trendWindowPassed) {

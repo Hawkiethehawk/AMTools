@@ -255,14 +255,22 @@ function Invoke-LarkJson {
   # by default on Chinese Windows, which corrupts the redirected payload before ConvertFrom-Json sees it.
   $previousConsoleOutputEncoding = [Console]::OutputEncoding
   $previousOutputEncoding = $OutputEncoding
+  $savedUpdateNotifier = $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER
+  $savedSkillsNotifier = $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER
   [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
   $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+  $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER = '1'
+  $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = '1'
   try {
     & lark-cli @Arguments *> $outputPath
     $exitCode = $LASTEXITCODE
   } finally {
     [Console]::OutputEncoding = $previousConsoleOutputEncoding
     $OutputEncoding = $previousOutputEncoding
+    if ($null -ne $savedUpdateNotifier) { $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER = $savedUpdateNotifier }
+    else { Remove-Item Env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER -ErrorAction SilentlyContinue }
+    if ($null -ne $savedSkillsNotifier) { $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = $savedSkillsNotifier }
+    else { Remove-Item Env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER -ErrorAction SilentlyContinue }
   }
   $raw = if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
     Get-Content -LiteralPath $outputPath -Raw -Encoding UTF8
@@ -297,6 +305,88 @@ function Invoke-WhiteboardReadback([string[]]$Arguments, [string]$OutputName) {
   }
 }
 
+$script:CheckBatchDepth = 0
+$script:CheckQueue = $null
+
+function Start-CheckBatch {
+  if ($script:CheckBatchDepth -eq 0) {
+    $script:CheckQueue = [System.Collections.Generic.List[object]]::new()
+  }
+  $script:CheckBatchDepth++
+}
+
+function Complete-CheckBatch {
+  if ($script:CheckBatchDepth -le 0) { return }
+  $script:CheckBatchDepth--
+  if ($script:CheckBatchDepth -gt 0) { return }
+  $queue = $script:CheckQueue
+  $script:CheckQueue = $null
+  if ($null -eq $queue -or $queue.Count -eq 0) { return }
+
+  $utf8 = [System.Text.UTF8Encoding]::new($false)
+  $maxParallel = 6
+  $active = [System.Collections.Generic.List[object]]::new()
+  $next = 0
+  try {
+    while ($next -lt $queue.Count -or $active.Count -gt 0) {
+      while ($next -lt $queue.Count -and $active.Count -lt $maxParallel) {
+        $job = $queue[$next++]
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = $utf8
+        $psi.StandardErrorEncoding = $utf8
+        if ($job.Kind -eq 'pwsh') {
+          $psi.FileName = $PowerShellPath
+          foreach ($a in @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $job.ScriptPath)) { [void]$psi.ArgumentList.Add([string]$a) }
+        } else {
+          $psi.FileName = (Get-Command python -ErrorAction Stop | Select-Object -First 1).Source
+          $psi.Environment['PYTHONIOENCODING'] = 'utf-8'
+          $psi.Environment['PYTHONDONTWRITEBYTECODE'] = '1'
+          [void]$psi.ArgumentList.Add([string]$job.ScriptPath)
+        }
+        foreach ($a in @($job.Arguments)) { [void]$psi.ArgumentList.Add([string]$a) }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $job.Process = $proc
+        $job.OutTask = $proc.StandardOutput.ReadToEndAsync()
+        $job.ErrTask = $proc.StandardError.ReadToEndAsync()
+        [void]$active.Add($job)
+      }
+      for ($idx = $active.Count - 1; $idx -ge 0; $idx--) {
+        $job = $active[$idx]
+        if (-not $job.Process.HasExited) { continue }
+        $job.Process.WaitForExit()
+        $job.ExitCode = $job.Process.ExitCode
+        $stdout = $job.OutTask.GetAwaiter().GetResult()
+        $stderr = $job.ErrTask.GetAwaiter().GetResult()
+        $combined = if ($stderr) {
+          if ($stdout -and -not $stdout.EndsWith("`n")) { $stdout + [Environment]::NewLine + $stderr } else { $stdout + $stderr }
+        } else { $stdout }
+        [System.IO.File]::WriteAllText($job.OutputPath, [string]$combined, $utf8)
+        $job.Output = [string]$combined
+        $job.Process.Dispose()
+        $job.Process = $null
+        $active.RemoveAt($idx)
+      }
+      if ($active.Count -gt 0) { Start-Sleep -Milliseconds 10 }
+    }
+    foreach ($job in $queue) {
+      if ($job.ExitCode -ne 0 -or $job.Output -notmatch $job.SuccessPattern) {
+        throw "formal cover validator failed: $($job.Name); exit code $($job.ExitCode); see $($job.OutputPath)"
+      }
+    }
+  } finally {
+    foreach ($job in $queue) {
+      if ($null -ne $job.Process) {
+        try { if (-not $job.Process.HasExited) { $job.Process.Kill($true) }; $job.Process.WaitForExit() } catch {}
+        $job.Process.Dispose()
+      }
+    }
+  }
+}
+
 function Invoke-PowerShellCheck {
   param(
     [string]$Name,
@@ -306,6 +396,13 @@ function Invoke-PowerShellCheck {
   )
 
   $outputPath = Join-Path $CoverDir "$Name.log"
+  if ($null -ne $script:CheckQueue) {
+    [void]$script:CheckQueue.Add([pscustomobject]@{
+      Kind = 'pwsh'; Name = $Name; ScriptPath = $ScriptPath; Arguments = @($Arguments);
+      SuccessPattern = $SuccessPattern; OutputPath = $outputPath; Process = $null; OutTask = $null; ErrTask = $null; ExitCode = -1; Output = ''
+    })
+    return
+  }
   & $PowerShellPath -NoProfile -ExecutionPolicy Bypass -File $ScriptPath @Arguments *> $outputPath
   $exitCode = $LASTEXITCODE
   $text = if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
@@ -325,6 +422,13 @@ function Invoke-PythonCheck {
   )
 
   $outputPath = Join-Path $CoverDir "$Name.log"
+  if ($null -ne $script:CheckQueue) {
+    [void]$script:CheckQueue.Add([pscustomobject]@{
+      Kind = 'python'; Name = $Name; ScriptPath = $ScriptPath; Arguments = @($Arguments);
+      SuccessPattern = $SuccessPattern; OutputPath = $outputPath; Process = $null; OutTask = $null; ErrTask = $null; ExitCode = -1; Output = ''
+    })
+    return
+  }
   & python $ScriptPath @Arguments *> $outputPath
   $exitCode = $LASTEXITCODE
   $text = if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
@@ -333,6 +437,23 @@ function Invoke-PythonCheck {
   if ($exitCode -ne 0 -or $text -notmatch $SuccessPattern) {
     throw "formal cover validator failed: $Name; exit code $exitCode; see $outputPath"
   }
+}
+
+function Test-FormalBlockUnchanged([System.Xml.XmlElement]$FormalNode, [System.Xml.XmlElement]$PreparedDemoNode) {
+  if ($null -eq $FormalNode -or $null -eq $PreparedDemoNode) { return $false }
+  $formalClone = $FormalNode.CloneNode($true)
+  $demoClone = $PreparedDemoNode.CloneNode($true)
+  foreach ($clone in @($formalClone, $demoClone)) {
+    foreach ($attr in @('id', 'seq', 'seq-marker')) {
+      if ($clone.HasAttribute($attr)) { $clone.RemoveAttribute($attr) }
+    }
+    foreach ($desc in @($clone.SelectNodes('.//*[@id or @seq or @seq-marker]'))) {
+      foreach ($attr in @('id', 'seq', 'seq-marker')) {
+        if ($desc.HasAttribute($attr)) { $desc.RemoveAttribute($attr) }
+      }
+    }
+  }
+  return ($formalClone.OuterXml -ceq $demoClone.OuterXml)
 }
 
 function Convert-DemoOpeningForFormal([System.Xml.XmlElement]$Block, [int]$Index) {
@@ -429,15 +550,21 @@ function Test-CompletedFormalResult([object]$PreviousResult) {
 }
 
 function Invoke-FormalPostChecks([string]$ReadbackFile, [string]$DemoFile) {
-  Invoke-PowerShellCheck 'formal-document-after' $DocumentVerifier @('-Content', $ReadbackFile, '-ExpectedTitle', $ExpectedFormalTitle, '-RemoteReadback', '-FormalDocument')
-  Invoke-PowerShellCheck 'formal-table-layout-after' $TableVerifier @('-Content', $ReadbackFile)
-  Invoke-PowerShellCheck 'formal-report-contract-after' $ContractVerifier @('-Content', $ReadbackFile, '-ExamplesPath', $ExamplesFile)
-  Invoke-PowerShellCheck 'formal-parity-after' $ParityVerifier @('-FormalContent', $ReadbackFile, '-DemoContent', $DemoFile)
-  Invoke-PowerShellCheck 'report-data-after' $ReportDataVerifier @('-Data', $ReportDataFile)
-  Invoke-PowerShellCheck 'chart-layout-after' $ChartLayoutVerifier @('-InputDir', $OutputDir)
-  Invoke-PythonCheck 'numeric-parity-after' $NumericParityVerifier @('--analysis', $AnalysisFile, '--report-data', $ReportDataFile, '--demo', $ReadbackFile, '--charts-dir', $OutputDir)
-  Invoke-PythonCheck 'category-disclosure-after' $CategoryDisclosureVerifier @('--analysis', $AnalysisFile, '--document', $ReadbackFile)
-  Invoke-PythonCheck 'category-language-after' $CategoryLanguageVerifier @('--document', $ReadbackFile, '--charts-dir', $OutputDir)
+  $batched = $null -ne (Get-Command Start-CheckBatch -ErrorAction SilentlyContinue)
+  if ($batched) { Start-CheckBatch }
+  try {
+    Invoke-PowerShellCheck 'formal-document-after' $DocumentVerifier @('-Content', $ReadbackFile, '-ExpectedTitle', $ExpectedFormalTitle, '-RemoteReadback', '-FormalDocument')
+    Invoke-PowerShellCheck 'formal-table-layout-after' $TableVerifier @('-Content', $ReadbackFile)
+    Invoke-PowerShellCheck 'formal-report-contract-after' $ContractVerifier @('-Content', $ReadbackFile, '-ExamplesPath', $ExamplesFile)
+    Invoke-PowerShellCheck 'formal-parity-after' $ParityVerifier @('-FormalContent', $ReadbackFile, '-DemoContent', $DemoFile)
+    Invoke-PowerShellCheck 'report-data-after' $ReportDataVerifier @('-Data', $ReportDataFile)
+    Invoke-PowerShellCheck 'chart-layout-after' $ChartLayoutVerifier @('-InputDir', $OutputDir)
+    Invoke-PythonCheck 'numeric-parity-after' $NumericParityVerifier @('--analysis', $AnalysisFile, '--report-data', $ReportDataFile, '--demo', $ReadbackFile, '--charts-dir', $OutputDir)
+    Invoke-PythonCheck 'category-disclosure-after' $CategoryDisclosureVerifier @('--analysis', $AnalysisFile, '--document', $ReadbackFile)
+    Invoke-PythonCheck 'category-language-after' $CategoryLanguageVerifier @('--document', $ReadbackFile, '--charts-dir', $OutputDir)
+  } finally {
+    if ($batched) { Complete-CheckBatch }
+  }
 }
 
 function Invoke-PendingRevalidation {
@@ -639,20 +766,25 @@ try {
   $FormalBeforeFile = Join-Path $CoverDir 'formal-before-cover.json'
   Write-JsonPath $FormalBeforeFile $formalPayload
 
-  Invoke-PowerShellCheck 'demo-document-before' $DocumentVerifier @('-Content', $DemoBeforeFile, '-ExpectedTitle', $demoTitle, '-RemoteReadback')
-  Invoke-PowerShellCheck 'demo-table-layout-before' $TableVerifier @('-Content', $DemoBeforeFile)
-  Invoke-PowerShellCheck 'demo-report-contract-before' $ContractVerifier @('-Content', $DemoBeforeFile, '-ExamplesPath', $ExamplesFile)
-  Invoke-PowerShellCheck 'report-data-before' $ReportDataVerifier @('-Data', $ReportDataFile)
-  Invoke-PowerShellCheck 'chart-layout-before' $ChartLayoutVerifier @('-InputDir', $OutputDir)
-  Invoke-PythonCheck 'numeric-parity-before' $NumericParityVerifier @('--analysis', $AnalysisFile, '--report-data', $ReportDataFile, '--demo', $DemoBeforeFile, '--charts-dir', $OutputDir)
-  Invoke-PythonCheck 'category-disclosure-before' $CategoryDisclosureVerifier @('--analysis', $AnalysisFile, '--document', $DemoBeforeFile)
-  Invoke-PythonCheck 'category-language-before' $CategoryLanguageVerifier @('--document', $DemoBeforeFile, '--charts-dir', $OutputDir)
-  if ($InitializeEmptyFormal) {
-    Assert-EmptyFormalTarget $formalPayload $demoPayload
-    # The explicitly approved, fully validated Demo supplies the first structure;
-    # an empty destination cannot be a report baseline.
-  } else {
-    Invoke-PowerShellCheck 'formal-parity-before' $ParityVerifier @('-FormalContent', $FormalBeforeFile, '-DemoContent', $DemoBeforeFile)
+  Start-CheckBatch
+  try {
+    Invoke-PowerShellCheck 'demo-document-before' $DocumentVerifier @('-Content', $DemoBeforeFile, '-ExpectedTitle', $demoTitle, '-RemoteReadback')
+    Invoke-PowerShellCheck 'demo-table-layout-before' $TableVerifier @('-Content', $DemoBeforeFile)
+    Invoke-PowerShellCheck 'demo-report-contract-before' $ContractVerifier @('-Content', $DemoBeforeFile, '-ExamplesPath', $ExamplesFile)
+    Invoke-PowerShellCheck 'report-data-before' $ReportDataVerifier @('-Data', $ReportDataFile)
+    Invoke-PowerShellCheck 'chart-layout-before' $ChartLayoutVerifier @('-InputDir', $OutputDir)
+    Invoke-PythonCheck 'numeric-parity-before' $NumericParityVerifier @('--analysis', $AnalysisFile, '--report-data', $ReportDataFile, '--demo', $DemoBeforeFile, '--charts-dir', $OutputDir)
+    Invoke-PythonCheck 'category-disclosure-before' $CategoryDisclosureVerifier @('--analysis', $AnalysisFile, '--document', $DemoBeforeFile)
+    Invoke-PythonCheck 'category-language-before' $CategoryLanguageVerifier @('--document', $DemoBeforeFile, '--charts-dir', $OutputDir)
+    if ($InitializeEmptyFormal) {
+      Assert-EmptyFormalTarget $formalPayload $demoPayload
+      # The explicitly approved, fully validated Demo supplies the first structure;
+      # an empty destination cannot be a report baseline.
+    } else {
+      Invoke-PowerShellCheck 'formal-parity-before' $ParityVerifier @('-FormalContent', $FormalBeforeFile, '-DemoContent', $DemoBeforeFile)
+    }
+  } finally {
+    Complete-CheckBatch
   }
 
   [xml]$formalXml = '<root>' + [string]$formalDocument.content + '</root>'
@@ -671,6 +803,8 @@ try {
   $blockReplacements = @()
   $listReplacements = @()
   $whiteboards = @()
+  $skippedUnchangedBlocks = 0
+  $fallbackOpeningBlock = $null
   $svgNames = @('01-global.svg', '02-trend.svg', '03-category.svg', '04-countries.svg', '05-regions.svg')
   $whiteboardIndex = 0
   $initialContentFile = Join-Path $coverBlocks 'initial-formal.xml'
@@ -681,13 +815,18 @@ try {
       $approvedSvgContents += Get-Content -LiteralPath (Join-Path $OutputDir $svg) -Raw -Encoding UTF8
     }
     [System.IO.File]::WriteAllText($initialContentFile, (New-InitialFormalContent $demoPayload $ExpectedFormalTitle $approvedSvgContents), [System.Text.UTF8Encoding]::new($false))
-    Invoke-PowerShellCheck 'initial-formal-document-before' $DocumentVerifier @('-Content', $initialContentFile, '-ExpectedTitle', $ExpectedFormalTitle, '-FormalDocument')
-    Invoke-PowerShellCheck 'initial-formal-table-before' $TableVerifier @('-Content', $initialContentFile)
-    Invoke-PowerShellCheck 'initial-formal-contract-before' $ContractVerifier @('-Content', $initialContentFile, '-ExamplesPath', $ExamplesFile)
-    Invoke-PowerShellCheck 'formal-parity-before' $ParityVerifier @('-FormalContent', $initialContentFile, '-DemoContent', $DemoBeforeFile)
-    Invoke-PythonCheck 'initial-numeric-parity-before' $NumericParityVerifier @('--analysis', $AnalysisFile, '--report-data', $ReportDataFile, '--demo', $initialContentFile, '--charts-dir', $OutputDir)
-    Invoke-PythonCheck 'initial-category-disclosure-before' $CategoryDisclosureVerifier @('--analysis', $AnalysisFile, '--document', $initialContentFile)
-    Invoke-PythonCheck 'initial-category-language-before' $CategoryLanguageVerifier @('--document', $initialContentFile, '--charts-dir', $OutputDir)
+    Start-CheckBatch
+    try {
+      Invoke-PowerShellCheck 'initial-formal-document-before' $DocumentVerifier @('-Content', $initialContentFile, '-ExpectedTitle', $ExpectedFormalTitle, '-FormalDocument')
+      Invoke-PowerShellCheck 'initial-formal-table-before' $TableVerifier @('-Content', $initialContentFile)
+      Invoke-PowerShellCheck 'initial-formal-contract-before' $ContractVerifier @('-Content', $initialContentFile, '-ExamplesPath', $ExamplesFile)
+      Invoke-PowerShellCheck 'formal-parity-before' $ParityVerifier @('-FormalContent', $initialContentFile, '-DemoContent', $DemoBeforeFile)
+      Invoke-PythonCheck 'initial-numeric-parity-before' $NumericParityVerifier @('--analysis', $AnalysisFile, '--report-data', $ReportDataFile, '--demo', $initialContentFile, '--charts-dir', $OutputDir)
+      Invoke-PythonCheck 'initial-category-disclosure-before' $CategoryDisclosureVerifier @('--analysis', $AnalysisFile, '--document', $initialContentFile)
+      Invoke-PythonCheck 'initial-category-language-before' $CategoryLanguageVerifier @('--document', $initialContentFile, '--charts-dir', $OutputDir)
+    } finally {
+      Complete-CheckBatch
+    }
   }
   for ($index = 1; -not $InitializeEmptyFormal -and $index -lt $formalNodes.Count; $index++) {
     $formalNode = $formalNodes[$index]
@@ -707,6 +846,7 @@ try {
       }
       $whiteboards += [ordered]@{
         index = $index
+        boardNumber = $whiteboardIndex
         token = $formalToken
         svg = $svgNames[$whiteboardIndex - 1]
       }
@@ -721,6 +861,21 @@ try {
       $copy.RemoveAttribute('id')
     }
     Convert-DemoOpeningForFormal $copy $index
+
+    if (Test-FormalBlockUnchanged $formalNode $copy) {
+      $skippedUnchangedBlocks++
+      if ($index -eq 1 -and $formalNode.LocalName -notin @('ol', 'ul') -and -not [string]::IsNullOrWhiteSpace($formalNode.GetAttribute('id'))) {
+        $fallbackFile = Join-Path $coverBlocks 'block-opening-fallback.xml'
+        [System.IO.File]::WriteAllText($fallbackFile, $copy.OuterXml, (New-Object System.Text.UTF8Encoding($false)))
+        $fallbackOpeningBlock = [ordered]@{
+          index = $index
+          blockId = $formalNode.GetAttribute('id')
+          file = $fallbackFile.Substring($AmdaProjectDir.Length + 1)
+        }
+      }
+      continue
+    }
+
     $blockFile = Join-Path $coverBlocks ("block-{0:D2}.xml" -f ($blockReplacements.Count + $listReplacements.Count + 1))
     [System.IO.File]::WriteAllText($blockFile, $copy.OuterXml, (New-Object System.Text.UTF8Encoding($false)))
     $relativeBlockFile = $blockFile.Substring($AmdaProjectDir.Length + 1)
@@ -748,6 +903,9 @@ try {
         file = $relativeBlockFile
       }
     }
+  }
+  if (-not $InitializeEmptyFormal -and $blockReplacements.Count -eq 0 -and $listReplacements.Count -eq 0 -and $null -ne $fallbackOpeningBlock) {
+    $blockReplacements += $fallbackOpeningBlock
   }
   if (-not $InitializeEmptyFormal -and $whiteboards.Count -ne 5) {
     throw "Expected exactly five formal whiteboards, got $($whiteboards.Count)"
@@ -781,7 +939,7 @@ try {
       if ([string]::IsNullOrWhiteSpace($token) -or $demoBoardTokens -contains $token) {
         throw 'Initial formal whiteboard must be a new resource independent of the Demo'
       }
-      $whiteboards += [ordered]@{ index = $boardIndex; token = $token; svg = $svgNames[$boardIndex] }
+      $whiteboards += [ordered]@{ index = $boardIndex; boardNumber = ($boardIndex + 1); token = $token; svg = $svgNames[$boardIndex] }
     }
     if (@($whiteboards.token | Sort-Object -Unique).Count -ne 5) { throw 'Initial formal whiteboards are not five distinct resources' }
     Invoke-PowerShellCheck 'initial-formal-parity' $ParityVerifier @('-FormalContent', (Join-Path $CoverDir 'formal-initialized.json'), '-DemoContent', $DemoBeforeFile)
@@ -804,37 +962,82 @@ try {
     }
   }
 
-  $oldLocation = Get-Location
-  try {
-    Set-Location $AmdaProjectDir
-    $whiteboardIndex = 0
-    foreach ($whiteboard in $whiteboards) {
-      $whiteboardIndex++
-      $previewDir = Join-Path $OutputDir "formal-cover-previews-$BatchId"
-      New-Item -ItemType Directory -Force -Path $previewDir | Out-Null
-      $sourcePath = 'output\charts\' + $whiteboard.svg
-      $previewPath = "output\charts\formal-cover-previews-$BatchId\$($whiteboardIndex.ToString('D2')).png"
+  $previewDir = Join-Path $OutputDir "formal-cover-previews-$BatchId"
+  New-Item -ItemType Directory -Force -Path $previewDir | Out-Null
+  # Five whiteboards have independent tokens; keep update -> preview -> raw strictly ordered
+  # per whiteboard while capping concurrency at 3 to stay gentle on Feishu rate limits.
+  $boardErrors = @($whiteboards | ForEach-Object -ThrottleLimit 3 -Parallel {
+    $ErrorActionPreference = 'Stop'
+    $wb = $_
+    $boardNum = if ($wb.boardNumber) { [int]$wb.boardNumber } else { [int]$wb.index + 1 }
+    $amdaDir = $using:AmdaProjectDir
+    $coverDir = $using:CoverDir
+    $batchId = $using:BatchId
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    $prevC = [Console]::OutputEncoding
+    $prevO = $OutputEncoding
+    $savedU = $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER
+    $savedS = $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER
+    $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER = '1'
+    $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = '1'
+    [Console]::OutputEncoding = $utf8
+    $OutputEncoding = $utf8
+    Push-Location -LiteralPath $amdaDir
+    try {
+      function Invoke-BoardLark([string[]]$CmdArgs, [string]$OutName, [int]$MaxAttempts = 5, [bool]$RetryTransient = $false) {
+        $outFile = Join-Path $coverDir $OutName
+        for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+          & lark-cli @CmdArgs *> $outFile
+          $ec = $LASTEXITCODE
+          $raw = if (Test-Path -LiteralPath $outFile -PathType Leaf) { [System.IO.File]::ReadAllText($outFile, $utf8) } else { '' }
+          $js = $raw.IndexOf('{')
+          if ($ec -eq 0 -and $js -ge 0) {
+            try {
+              $payload = $raw.Substring($js) | ConvertFrom-Json
+              if ([bool]$payload.ok) { return $payload }
+            } catch {}
+          }
+          $isRetryable = ($raw -match '(?<!\d)2890007(?!\d)') -or ($RetryTransient -and $raw -match '(?i)429|rate\s*limit|Too Many Requests')
+          if ($attempt -eq $MaxAttempts -or -not $isRetryable) {
+            throw "lark-cli failed for $OutName with exit code $ec; see $outFile"
+          }
+          Start-Sleep -Seconds ([Math]::Min(10, 2 * $attempt))
+        }
+      }
+
+      $sourcePath = 'output\charts\' + $wb.svg
+      $previewPath = "output\charts\formal-cover-previews-$batchId\$($boardNum.ToString('D2')).png"
       $updateArgs = @(
-        'whiteboard', '+update', '--as', 'user', '--whiteboard-token', $whiteboard.token,
+        'whiteboard', '+update', '--as', 'user', '--whiteboard-token', $wb.token,
         '--input_format', 'svg', '--source', ('@' + $sourcePath), '--overwrite',
-        '--idempotent-token', ("amda-cover-$BatchId-" + $whiteboardIndex.ToString('D2')), '--format', 'json'
+        '--idempotent-token', ("amda-cover-$batchId-" + $boardNum.ToString('D2')), '--format', 'json'
       )
-      $null = Invoke-LarkJson $updateArgs ("whiteboard-update-{0:D2}.json" -f $whiteboardIndex)
+      $null = Invoke-BoardLark $updateArgs ("whiteboard-update-{0:D2}.json" -f $boardNum) 3 $true
       $queryArgs = @(
-        'whiteboard', '+query', '--as', 'user', '--whiteboard-token', $whiteboard.token,
+        'whiteboard', '+query', '--as', 'user', '--whiteboard-token', $wb.token,
         '--output_as', 'image', '--output', $previewPath, '--overwrite', '--format', 'json'
       )
-      $null = Invoke-WhiteboardReadback $queryArgs ("whiteboard-preview-{0:D2}.json" -f $whiteboardIndex)
-      $null = Invoke-WhiteboardReadback @('whiteboard', '+query', '--as', 'user', '--whiteboard-token', $whiteboard.token, '--output_as', 'raw', '--format', 'json') ("whiteboard-raw-{0:D2}.json" -f $whiteboardIndex)
-      $pngPath = Join-Path $AmdaProjectDir $previewPath
+      $null = Invoke-BoardLark $queryArgs ("whiteboard-preview-{0:D2}.json" -f $boardNum) 5 $true
+      $null = Invoke-BoardLark @('whiteboard', '+query', '--as', 'user', '--whiteboard-token', $wb.token, '--output_as', 'raw', '--format', 'json') ("whiteboard-raw-{0:D2}.json" -f $boardNum) 5 $true
+      $pngPath = Join-Path $amdaDir $previewPath
       $jpgPath = [System.IO.Path]::ChangeExtension($pngPath, '.jpg')
       $actualPreview = if (Test-Path -LiteralPath $pngPath) { $pngPath } elseif (Test-Path -LiteralPath $jpgPath) { $jpgPath } else { '' }
       if ([string]::IsNullOrWhiteSpace($actualPreview) -or (Get-Item -LiteralPath $actualPreview).Length -le 0) {
-        throw "Formal whiteboard preview is missing or empty: $whiteboardIndex"
+        throw "Formal whiteboard preview is missing or empty: $boardNum"
       }
+      return $null
+    } catch {
+      return "Whiteboard ${boardNum}: $($_.Exception.Message)"
+    } finally {
+      Pop-Location
+      [Console]::OutputEncoding = $prevC
+      $OutputEncoding = $prevO
+      if ($null -ne $savedU) { $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER = $savedU } else { Remove-Item Env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER -ErrorAction SilentlyContinue }
+      if ($null -ne $savedS) { $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = $savedS } else { Remove-Item Env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER -ErrorAction SilentlyContinue }
     }
-  } finally {
-    Set-Location $oldLocation
+  } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  if ($boardErrors.Count -gt 0) {
+    throw ($boardErrors -join '; ')
   }
 
   $formalAfterPayload = Invoke-LarkJson @('docs', '+fetch', '--as', 'user', '--doc', $script:FormalUrl, '--detail', 'full', '--format', 'json') 'formal-after-fetch.json'

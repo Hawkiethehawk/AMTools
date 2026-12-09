@@ -477,9 +477,13 @@ async function main() {
        !amdaTriggerSource.includes('identify JPEG or PNG from the file signature') ||
        !amdaTriggerSource.includes('Never fail only because the filename extension differs') ||
        !amdaTriggerSource.includes('If the prior failure affected only a validator or preview tool') ||
-       !amdaTriggerSource.includes('[string]$CodexModel') ||
-       !amdaTriggerSource.includes('if (-not [string]::IsNullOrWhiteSpace($CodexModel))') ||
-       !amdaTriggerSource.includes("$arguments += @('--model', $CodexModel.Trim())") ||
+       !amdaTriggerSource.includes('[string]$Worker =') ||
+       !amdaTriggerSource.includes('[string]$WorkerModel =') ||
+       !amdaTriggerSource.includes('amda-worker-adapter.ps1') ||
+       !amdaTriggerSource.includes('Resolve-AmdaWorkerConfig') ||
+       !amdaTriggerSource.includes('Invoke-AmdaWorker') ||
+       !amdaTriggerSource.includes('prepare-amda-batch.ps1') ||
+       !amdaTriggerSource.includes('run-amda-validators.ps1') ||
        !amdaTriggerSource.includes('[switch]$VerificationOnly') ||
        !amdaTriggerSource.includes('$ExistingDemoAuditor') ||
        !amdaTriggerSource.includes('Deterministic AMDA verification-only audit started') ||

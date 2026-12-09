@@ -29,7 +29,7 @@ description: Generate or update an AppMagic global market analysis in Feishu fro
 ## 本地产物目录
 
 - AMDA 图表分析产生的所有本地产物（五张 SVG/PNG、`.render-stages/` 中间文件、数据 JSON 等）一律写入 AMDA 项目文件夹内的 `output\charts\` 子目录；项目文件夹由环境变量 `AMDA_PROJECT_DIR` 指定，未设置时默认使用 AMTools 仓库内的 `skills\AMDA` 目录。
-- 禁止把上述产物写入 Codex 工作仓库根目录、`output/`、`artifacts/`、`diagrams/`、`tmp/` 或任何其它位置。
+- 禁止把上述产物写入工作仓库根目录、`output/`、`artifacts/`、`diagrams/`、`tmp/` 或任何其它位置。
 - 调用 `scripts/render-market-charts.ps1` 或 `scripts/render-category-countries-chart.ps1` 时，不传输出参数时脚本默认输出到该目录；显式传参也只能指向 AMDA 项目文件夹内部。
 
 ## 必须先读

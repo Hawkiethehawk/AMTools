@@ -32,7 +32,7 @@ $validatorNames = @($ast.FindAll({
     $match = [regex]::Match($_.Extent.Text, "-Name\s+'([^']+)'")
     if ($match.Success) { $match.Groups[1].Value }
 })
-$expectedNames = @('report-data','chart-layout','table-layout','report-contract','document','formal-parity','numeric-parity','source-drift','category-disclosure')
+$expectedNames = @('report-data','chart-layout','table-layout','report-contract','document','category-language','formal-parity','numeric-parity','source-drift','category-disclosure')
 if (($validatorNames -join ',') -ne ($expectedNames -join ',')) { throw 'Original eight validator calls or added disclosure gate are missing or reordered' }
 
 $chartsRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\output\charts'))

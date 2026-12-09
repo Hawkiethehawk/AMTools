@@ -144,6 +144,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $AmdaDir 'SKILL.md') -PathType Leaf)
     throw "AMDA Skill entry does not exist: $AmdaDir\SKILL.md"
 }
 Register-AMDASkillLink -SourceDir $AmdaDir -Destination (Join-Path $HOME '.claude\skills\AMDA')
+Register-AMDASkillLink -SourceDir $AmdaDir -Destination (Join-Path $HOME '.agents\skills\AMDA')
 Register-AMDASkillLink -SourceDir $AmdaDir -Destination (Join-Path $HOME '.codex\skills\AMDA')
 
 # ── 7. 验证 ──

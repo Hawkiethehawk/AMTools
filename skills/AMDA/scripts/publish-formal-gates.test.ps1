@@ -570,4 +570,11 @@ try {
     }
 }
 
+Import-PublisherFunction 'Test-FormalBlockUnchanged'
+[xml]$unchangedPair = '<root><h1 id="old-1">核心观点速读</h1><h1 id="new-9">核心观点速读</h1><p id="p1">旧正文</p><p id="p2">新正文</p><ol><li id="l1" seq="auto" seq-marker="1.">同项</li></ol><ol><li id="l2" seq="auto" seq-marker="1.">同项</li></ol></root>'
+$pairNodes = @($unchangedPair.root.ChildNodes)
+Assert-True (Test-FormalBlockUnchanged $pairNodes[0] $pairNodes[1]) 'Identical heading with different ids should be detected as unchanged'
+Assert-True (-not (Test-FormalBlockUnchanged $pairNodes[2] $pairNodes[3])) 'Changed paragraph must not be skipped'
+Assert-True (Test-FormalBlockUnchanged $pairNodes[4] $pairNodes[5]) 'Identical ordered list with different ids should be detected as unchanged'
+
 Write-Output "AMDA_FORMAL_GATES: PASS ($script:Assertions assertions; isolated functions and guarded command contracts)"

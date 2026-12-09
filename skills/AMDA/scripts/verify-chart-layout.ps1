@@ -22,6 +22,14 @@ $expectedFiles = @(
 )
 $errors = [System.Collections.Generic.List[string]]::new()
 
+# SVG trees are read-only during validation. Reference-keyed, per-file caches
+# cannot confuse duplicate/missing SVG ids or nodes from different documents.
+$childrenCache = [Collections.Generic.Dictionary[object,object]]::new([Collections.Generic.ReferenceEqualityComparer]::Instance)
+$positionCache = [Collections.Generic.Dictionary[object,object]]::new([Collections.Generic.ReferenceEqualityComparer]::Instance)
+$textCache = [Collections.Generic.Dictionary[object,object]]::new([Collections.Generic.ReferenceEqualityComparer]::Instance)
+$labelCache = [Collections.Generic.Dictionary[object,object]]::new([Collections.Generic.ReferenceEqualityComparer]::Instance)
+$shapeCache = [Collections.Generic.Dictionary[object,object]]::new([Collections.Generic.ReferenceEqualityComparer]::Instance)
+
 function Add-CheckError {
     param([string]$Message)
 
@@ -31,7 +39,12 @@ function Add-CheckError {
 function Get-ElementChildren {
     param([System.Xml.XmlNode]$Node)
 
-    return @($Node.ChildNodes | Where-Object { $_.NodeType -eq 'Element' })
+    if (-not $childrenCache.ContainsKey($Node)) {
+        $childrenCache[$Node] = @(foreach ($child in $Node.ChildNodes) {
+            if ($child.NodeType -eq [System.Xml.XmlNodeType]::Element) { $child }
+        })
+    }
+    return $childrenCache[$Node]
 }
 
 function Get-Translate {
@@ -54,6 +67,10 @@ function Get-AbsolutePosition {
         [System.Xml.XmlElement]$Root
     )
 
+    if ($positionCache.ContainsKey($Node)) {
+        $cached = $positionCache[$Node]
+        if ([object]::ReferenceEquals($cached.Root, $Root)) { return $cached.Position }
+    }
     $x = 0.0
     $y = 0.0
     $current = $Node
@@ -70,19 +87,29 @@ function Get-AbsolutePosition {
         throw "Root ancestor not found for node $($Node.GetAttribute('id'))"
     }
 
-    return @($x, $y)
+    # Cache only the complete result: retain the original leaf-to-root addition
+    # order (and transform/ancestor errors), rather than regrouping doubles.
+    $position = @($x, $y)
+    $positionCache[$Node] = @{ Root = $Root; Position = $position }
+    return $position
 }
 
 function Get-TextNode {
     param([System.Xml.XmlElement]$Node)
 
-    return $Node.SelectSingleNode(".//*[local-name()='text']")
+    if (-not $textCache.ContainsKey($Node)) {
+        $textCache[$Node] = $Node.SelectSingleNode(".//*[local-name()='text']")
+    }
+    return $textCache[$Node]
 }
 
 function Get-TextLabel {
     param([System.Xml.XmlElement]$Node)
 
-    return (($Node.InnerText -replace '\s+', ' ').Trim())
+    if (-not $labelCache.ContainsKey($Node)) {
+        $labelCache[$Node] = (($Node.InnerText -replace '\s+', ' ').Trim())
+    }
+    return $labelCache[$Node]
 }
 
 function Get-EstimatedTextWidth {
@@ -113,7 +140,7 @@ function Get-NodeHorizontalBounds {
     )
 
     $position = Get-AbsolutePosition $Node $Root
-    $rect = $Node.SelectSingleNode('./*[local-name()="rect"]')
+    $rect = (Get-ChildShape $Node 'rect')
     if ($null -ne $rect) {
         $x = if ($rect.HasAttribute('x')) { [double]::Parse($rect.GetAttribute('x'), $culture) } else { 0.0 }
         $width = [double]::Parse($rect.GetAttribute('width'), $culture)
@@ -138,7 +165,7 @@ function Get-NodeHorizontalBounds {
         }
     }
 
-    $path = $Node.SelectSingleNode('./*[local-name()="path"]')
+    $path = (Get-ChildShape $Node 'path')
     if ($null -ne $path -and $path.GetAttribute('d') -match 'M\s*0\s*0\s*L\s*([-+0-9.eE]+)\s*0') {
         $endX = [double]::Parse($Matches[1], $culture)
         return [pscustomobject]@{
@@ -147,7 +174,7 @@ function Get-NodeHorizontalBounds {
         }
     }
 
-    $text = $Node.SelectSingleNode('.//*[local-name()="text"]')
+    $text = Get-TextNode $Node
     if ($null -ne $text) {
         $textX = if ($text.HasAttribute('x')) { [double]::Parse($text.GetAttribute('x'), $culture) } else { 0.0 }
         $width = Get-EstimatedTextWidth $Node
@@ -179,21 +206,19 @@ function New-LegendItem {
         [System.Xml.XmlElement]$Root
     )
 
-    $parts = @()
+    $left = [double]::PositiveInfinity
+    $right = [double]::NegativeInfinity
+    $count = 0
     foreach ($node in @($Nodes)) {
         $bounds = Get-NodeHorizontalBounds $node $Root
-        $parts += [pscustomobject]@{
-            Left = $bounds.Left
-            Right = $bounds.Right
-        }
+        $left = [math]::Min($left, $bounds.Left)
+        $right = [math]::Max($right, $bounds.Right)
+        $count++
     }
-    if ($parts.Count -eq 0) {
+    if ($count -eq 0) {
         throw 'Legend item must contain at least one element'
     }
-    return [pscustomobject]@{
-        Left = ($parts | Measure-Object -Property Left -Minimum).Minimum
-        Right = ($parts | Measure-Object -Property Right -Maximum).Maximum
-    }
+    return [pscustomobject]@{ Left = $left; Right = $right }
 }
 
 function Assert-LegendLayout {
@@ -208,8 +233,12 @@ function Assert-LegendLayout {
         return
     }
     $orderedItems = @($Items | Sort-Object Left)
-    $left = ($orderedItems | Measure-Object -Property Left -Minimum).Minimum
-    $right = ($orderedItems | Measure-Object -Property Right -Maximum).Maximum
+    $left = [double]::PositiveInfinity
+    $right = [double]::NegativeInfinity
+    foreach ($item in $orderedItems) {
+        $left = [math]::Min($left, $item.Left)
+        $right = [math]::Max($right, $item.Right)
+    }
     Assert-Approx (($left + $right) / 2) $ExpectedCenter "$Label overall center"
 
     $minimumGap = [double]$contract.spacing.minimumElementGap
@@ -226,10 +255,28 @@ function Assert-LegendLayout {
     }
 }
 
+# First direct child by local name, in document order, exactly as ./ * XPath
+# (without the space). Missing shapes are cached as well.
+function Get-ChildShape {
+    param([System.Xml.XmlElement]$Node, [string]$LocalName)
+
+    if (-not $shapeCache.ContainsKey($Node)) {
+        $shapes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach ($child in $Node.ChildNodes) {
+            if ($child.NodeType -eq [System.Xml.XmlNodeType]::Element -and -not $shapes.ContainsKey($child.LocalName)) {
+                $shapes[$child.LocalName] = $child
+            }
+        }
+        $shapeCache[$Node] = $shapes
+    }
+    $shape = $null
+    if ($shapeCache[$Node].TryGetValue($LocalName, [ref]$shape)) { return $shape }
+}
+
 function Get-PathNode {
     param([System.Xml.XmlElement]$Node)
 
-    return $Node.SelectSingleNode("./*[local-name()='path']")
+    return (Get-ChildShape $Node 'path')
 }
 
 function Assert-Approx {
@@ -334,41 +381,41 @@ function Assert-TopContentAnchor {
 
     switch ($FileName) {
         '01-global.svg' {
-            $legend = $children | Where-Object { (Get-TextLabel $_) -eq 'UST1T2T3其他' } | Select-Object -First 1
+            $legend = $children.Where({ (Get-TextLabel $_) -eq 'UST1T2T3其他' }) | Select-Object -First 1
             if ($null -ne $legend) {
                 $shape = $legend.SelectSingleNode(".//*[local-name()='rect'][@width <= 20]")
                 if ($null -ne $shape) { $anchorY = Get-ShapeCenterY $shape $Root }
             }
         }
         '03-category.svg' {
-            $legend = $children | Where-Object { (Get-TextLabel $_) -eq '下载T2+T3收入US+T1' } | Select-Object -First 1
+            $legend = $children.Where({ (Get-TextLabel $_) -eq '下载T2+T3收入US+T1' }) | Select-Object -First 1
             if ($null -ne $legend) {
                 $shape = $legend.SelectSingleNode(".//*[local-name()='rect'][@width <= 20]")
                 if ($null -ne $shape) { $anchorY = Get-ShapeCenterY $shape $Root }
             }
         }
         '02-trend.svg' {
-            $anchor = $children | Where-Object {
+            $anchor = $children.Where({
                 $path = Get-PathNode $_
                 $null -ne $path -and $path.GetAttribute('d') -eq 'M 0 0 L 28.08 0'
-            } | Select-Object -First 1
+            }) | Select-Object -First 1
             if ($null -ne $anchor) { $anchorY = (Get-AbsolutePosition $anchor $Root)[1] }
         }
         '04-countries.svg' {
-            $anchor = $children | Where-Object {
-                $shape = $_.SelectSingleNode('./*[local-name()="rect"]')
+            $anchor = $children.Where({
+                $shape = (Get-ChildShape $_ 'rect')
                 $null -ne $shape -and [double]$shape.GetAttribute('width') -eq 17.6 -and [double]$shape.GetAttribute('height') -eq 17.6
-            } | Select-Object -First 1
+            }) | Select-Object -First 1
             if ($null -ne $anchor) {
-                $shape = $anchor.SelectSingleNode('./*[local-name()="rect"]')
+                $shape = (Get-ChildShape $anchor 'rect')
                 $anchorY = Get-ShapeCenterY $shape $Root
             }
         }
         '05-regions.svg' {
-            $anchor = $children | Where-Object {
+            $anchor = $children.Where({
                 $shape = $_.SelectSingleNode("./*[local-name()='ellipse' or local-name()='circle']")
                 $null -ne $shape -and $shape.GetAttribute('fill') -eq '#2f67e8'
-            } | Select-Object -First 1
+            }) | Select-Object -First 1
             if ($null -ne $anchor) {
                 $shape = $anchor.SelectSingleNode("./*[local-name()='ellipse' or local-name()='circle']")
                 $anchorY = Get-ShapeCenterY $shape $Root
@@ -392,33 +439,33 @@ function Assert-CategoryCountryRows {
 
     $children = Get-ElementChildren $Main
     $expectedNames = $CategoryLabels
-    $nameNodes = @($children | Where-Object { (Get-TextLabel $_) -in $expectedNames })
+    $nameNodes = @($children.Where({ (Get-TextLabel $_) -in $expectedNames }))
     if ($nameNodes.Count -ne 7) {
         Add-CheckError "04-countries.svg must contain seven category labels, got $($nameNodes.Count)"
     }
     foreach ($name in $expectedNames) {
-        if (@($nameNodes | Where-Object { (Get-TextLabel $_) -eq $name }).Count -ne 1) {
+        if (@($nameNodes.Where({ (Get-TextLabel $_) -eq $name })).Count -ne 1) {
             Add-CheckError "04-countries.svg category label is missing or duplicated: $name"
         }
     }
 
-    $legendLabels = @($children | Where-Object { (Get-TextLabel $_) -match '^[A-Z]{2}$' } | ForEach-Object { Get-TextLabel $_ } | Sort-Object -Unique)
+    $legendLabels = @($children.Where({ (Get-TextLabel $_) -match '^[A-Z]{2}$' }) | ForEach-Object { Get-TextLabel $_ } | Sort-Object -Unique)
     if ($legendLabels.Count -lt 5) {
         Add-CheckError '04-countries.svg must contain at least five country-code legend labels'
     }
-    $legendMarkers = @($children | Where-Object {
-        $rect = $_.SelectSingleNode('./*[local-name()="rect"]')
+    $legendMarkers = @($children.Where({
+        $rect = (Get-ChildShape $_ 'rect')
         $null -ne $rect -and [double]$rect.GetAttribute('width') -eq 17.6 -and [double]$rect.GetAttribute('height') -eq 17.6
-    })
+    }))
     if ($legendMarkers.Count -ne $legendLabels.Count) {
         Add-CheckError "04-countries.svg legend marker count must match labels, got $($legendMarkers.Count) markers and $($legendLabels.Count) labels"
     }
-    $legendItems = @($legendMarkers | Sort-Object { [double]$_.SelectSingleNode('./*[local-name()="rect"]').GetAttribute('x') })
+    $legendItems = @($legendMarkers | Sort-Object { [double](Get-ChildShape $_ 'rect').GetAttribute('x') })
     $previousRight = $null
     $legendLeft = $null
     $legendRight = $null
     foreach ($item in $legendItems) {
-        $rect = $item.SelectSingleNode('./*[local-name()="rect"]')
+        $rect = (Get-ChildShape $item 'rect')
         $label = $item.SelectSingleNode('./*[local-name()="text"]')
         $tspan = if ($null -ne $label) { $label.SelectSingleNode('./*[local-name()="tspan"]') } else { $null }
         if ($null -eq $tspan -or (Get-TextLabel $item) -notmatch '^[A-Z]{2}$') {
@@ -446,11 +493,11 @@ function Assert-CategoryCountryRows {
         Assert-Approx (($legendLeft + $legendRight) / 2) ([double]$contract.categoryCountries.legendCenterX) '04-countries.svg legend center'
     }
 
-    $bars = @($children | Where-Object {
+    $bars = @($children.Where({
         $_.LocalName -eq 'rect' -and
         [double]$_.GetAttribute('height') -eq 44 -and
         [double]$_.GetAttribute('width') -gt 0
-    })
+    }))
     if ($bars.Count -lt 35 -or $bars.Count -gt 42) {
         Add-CheckError "04-countries.svg must contain five country bars plus an optional other segment per row, got $($bars.Count)"
         return
@@ -460,7 +507,7 @@ function Assert-CategoryCountryRows {
         Add-CheckError "04-countries.svg must contain seven bar rows, got $($rowYs.Count)"
     }
     foreach ($rowY in $rowYs) {
-        $rowBars = @($bars | Where-Object { [math]::Abs([double]$_.GetAttribute('y') - $rowY) -le $tolerance } | Sort-Object { [double]$_.GetAttribute('x') })
+        $rowBars = @($bars.Where({ [math]::Abs([double]$_.GetAttribute('y') - $rowY) -le $tolerance }) | Sort-Object { [double]$_.GetAttribute('x') })
         if ($rowBars.Count -lt 5 -or $rowBars.Count -gt 6) {
             Add-CheckError "04-countries.svg row at y=$rowY must contain five country bars plus at most one other segment, got $($rowBars.Count)"
             continue
@@ -472,14 +519,14 @@ function Assert-CategoryCountryRows {
             Add-CheckError "04-countries last bar right edge must be within 0.2 of 1430, got $right"
         }
         if ($rowBars.Count -eq 6) {
-            $otherBars = @($rowBars | Where-Object { $_.GetAttribute('fill') -eq '#e4e7ec' })
+            $otherBars = @($rowBars.Where({ $_.GetAttribute('fill') -eq '#e4e7ec' }))
             if ($otherBars.Count -ne 1) {
                 Add-CheckError "04-countries row at y=$rowY must have one #e4e7ec other segment"
             }
         }
     }
 
-    $noteDivider = $children | Where-Object { $_.GetAttribute('id') -eq 'note-divider' } | Select-Object -First 1
+    $noteDivider = $children.Where({ $_.GetAttribute('id') -eq 'note-divider' }) | Select-Object -First 1
     if ($null -eq $noteDivider) {
         Add-CheckError '04-countries.svg note divider is missing'
     }
@@ -489,7 +536,7 @@ function Assert-CategoryCountryRows {
             Add-CheckError '04-countries.svg note divider width is not 1491'
         }
     }
-    $notes = @($children | Where-Object { (Get-TextLabel $_) -match '^每个品类展示下载侧T2/T3范围内Top5重点国家' })
+    $notes = @($children.Where({ (Get-TextLabel $_) -match '^每个品类展示下载侧T2/T3范围内Top5重点国家' }))
     if ($notes.Count -ne 1) {
         Add-CheckError '04-countries.svg note is missing'
     }
@@ -512,7 +559,10 @@ function Assert-TextRules {
         [string]$FileName
     )
 
-    foreach ($text in @($Main.SelectNodes(".//*[local-name()='text']"))) {
+    $texts = $Main.SelectNodes(".//*[local-name()='text']")
+    $textContent = [Text.StringBuilder]::new()
+    foreach ($text in $texts) {
+        [void]$textContent.Append($text.InnerText)
         $size = [double]$text.GetAttribute('font-size')
         if ($size -lt 24) {
             Add-CheckError "$FileName has visible text below 24px"
@@ -534,7 +584,7 @@ function Assert-GlobalChart {
     )
 
     $children = Get-ElementChildren $Main
-    $legend = $children | Where-Object { (Get-TextLabel $_) -eq 'UST1T2T3其他' } | Select-Object -First 1
+    $legend = $children.Where({ (Get-TextLabel $_) -eq 'UST1T2T3其他' }) | Select-Object -First 1
     if ($null -eq $legend) {
         Add-CheckError '01-global.svg legend is missing'
     }
@@ -544,7 +594,7 @@ function Assert-GlobalChart {
                 ForEach-Object { $_.InnerText.Trim() }
         )
         $expectedLabels = @('US', 'T1', 'T2', 'T3', '其他')
-        if ($legendLabels.Count -ne 5 -or (@($expectedLabels | Where-Object { $legendLabels -notcontains $_ }).Count -gt 0)) {
+        if ($legendLabels.Count -ne 5 -or (@($expectedLabels.Where({ $legendLabels -notcontains $_ })).Count -gt 0)) {
             Add-CheckError '01-global.svg legend must contain US, T1, T2, T3 and 其他'
         }
         $markers = @($legend.SelectNodes('.//*[local-name()="rect"][@width="17.6"]'))
@@ -569,11 +619,11 @@ function Assert-GlobalChart {
     }
 
     $fills = @('#5b5ce2', '#20a7a0', '#63bce3', '#3867b9', '#cbd5e1')
-    $segments = @($children | Where-Object {
+    $segments = @($children.Where({
         $rect = Get-PathNode $_
-        $rect = $_.SelectSingleNode('./*[local-name()="rect"]')
+        $rect = (Get-ChildShape $_ 'rect')
         $null -ne $rect -and $rect.GetAttribute('width') -eq '220' -and $fills -contains $rect.GetAttribute('fill')
-    })
+    }))
     if ($segments.Count -ne 10) {
         Add-CheckError '01-global.svg main segment count is not ten'
         return
@@ -583,25 +633,25 @@ function Assert-GlobalChart {
         @{ Name = 'download'; X = 352; MinX = 0; MaxX = 800 },
         @{ Name = 'income'; X = 968; MinX = 800; MaxX = 2000 }
     )) {
-        $sideSegments = @($segments | Where-Object { (Get-AbsolutePosition $_ $Root)[0] -eq ((Get-AbsolutePosition $Main $Root)[0] + $side.X) })
+        $sideSegments = @($segments.Where({ (Get-AbsolutePosition $_ $Root)[0] -eq ((Get-AbsolutePosition $Main $Root)[0] + $side.X) }))
         if ($sideSegments.Count -ne 5) {
             Add-CheckError "01-global.svg $($side.Name) segment count is not five"
             continue
         }
         $outsideLabels = @()
         foreach ($code in @('US', 'T1', 'T2', 'T3')) {
-            $label = $children | Where-Object {
+            $label = $children.Where({
                 $text = Get-TextLabel $_
                 $position = Get-AbsolutePosition $_ $Root
                 $text -match "^$code\s" -and $position[0] -ge ((Get-AbsolutePosition $Main $Root)[0] + $side.MinX) -and $position[0] -lt ((Get-AbsolutePosition $Main $Root)[0] + $side.MaxX)
-            } | Select-Object -First 1
+            }) | Select-Object -First 1
             if ($null -eq $label) {
                 Add-CheckError "01-global.svg $($side.Name) label $code is missing"
                 continue
             }
             $labelPosition = Get-AbsolutePosition $label $Root
-            $segment = $sideSegments | Where-Object {
-                $rect = $_.SelectSingleNode('./*[local-name()="rect"]')
+            $segment = $sideSegments.Where({
+                $rect = (Get-ChildShape $_ 'rect')
                 $color = switch ($code) {
                     'US' { '#5b5ce2' }
                     'T1' { '#20a7a0' }
@@ -609,9 +659,9 @@ function Assert-GlobalChart {
                     'T3' { '#3867b9' }
                 }
                 $rect.GetAttribute('fill') -eq $color
-            } | Select-Object -First 1
+            }) | Select-Object -First 1
             $segmentPosition = Get-AbsolutePosition $segment $Root
-            $rect = $segment.SelectSingleNode('./*[local-name()="rect"]')
+            $rect = (Get-ChildShape $segment 'rect')
             $fontSize = [double](Get-TextNode $label).GetAttribute('font-size')
             $segmentCenterY = $segmentPosition[1] + ([double]$rect.GetAttribute('height') / 2)
             $needsOutside = [double]$rect.GetAttribute('height') -lt ($fontSize + 12) -or (Get-EstimatedTextWidth $label) + 24 -gt [double]$rect.GetAttribute('width')
@@ -622,7 +672,7 @@ function Assert-GlobalChart {
                     Add-CheckError "01-global.svg $($side.Name) $code short segment requires a dark external value label"
                 }
                 Assert-Approx $labelPosition[0] ($segmentPosition[0] + [double]$rect.GetAttribute('width') + 33) "01-global.svg $($side.Name) $code external label gap"
-                $leader = @($children | Where-Object { $_.GetAttribute('data-amda-global-leader') -eq "$($side.Name).$code" })
+                $leader = @($children.Where({ $_.GetAttribute('data-amda-global-leader') -eq "$($side.Name).$code" }))
                 if ($leader.Count -ne 1) {
                     Add-CheckError "01-global.svg $($side.Name) $code external label must have one leader"
                 } else {
@@ -648,9 +698,9 @@ function Assert-GlobalChart {
             }
         }
 
-        $sideTitles = @($children | Where-Object {
+        $sideTitles = @($children.Where({
             (Get-TextLabel $_) -eq $(if ($side.Name -eq 'download') { '下载侧' } else { '收入侧' })
-        } | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
+        }) | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
         if ($sideTitles.Count -ne 2) {
             Add-CheckError "01-global.svg $($side.Name) must have upper and lower titles"
             continue
@@ -658,7 +708,7 @@ function Assert-GlobalChart {
         $top = ($sideSegments | ForEach-Object { (Get-AbsolutePosition $_ $Root)[1] } | Measure-Object -Minimum).Minimum
         $bottom = ($sideSegments | ForEach-Object {
             $position = Get-AbsolutePosition $_ $Root
-            $rect = $_.SelectSingleNode('./*[local-name()="rect"]')
+            $rect = (Get-ChildShape $_ 'rect')
             $position[1] + [double]$rect.GetAttribute('height')
         } | Measure-Object -Maximum).Maximum
         $annotationY = $top
@@ -689,7 +739,7 @@ function Assert-NoteGeometry {
     )
 
     $children = Get-ElementChildren $Main
-    $note = $children | Where-Object { (Get-TextLabel $_) -match $NotePattern } | Select-Object -First 1
+    $note = $children.Where({ (Get-TextLabel $_) -match $NotePattern }) | Select-Object -First 1
     if ($null -eq $note) {
         Add-CheckError "$FileName note is missing"
         return
@@ -698,15 +748,14 @@ function Assert-NoteGeometry {
     $notePosition = Get-AbsolutePosition $note $Root
     $noteText = Get-TextNode $note
     $fontSize = [double]$noteText.GetAttribute('font-size')
-    $divider = $children |
-        Where-Object {
+    $divider = $children.Where({
             $path = Get-PathNode $_
             $position = Get-AbsolutePosition $_ $Root
             $null -ne $path -and
             $position[1] -lt $notePosition[1] -and
             $position[1] -gt 800 -and
             $path.GetAttribute('d') -eq ([string]::Format($culture, 'M 0 0 L {0:0.####} 0', $ExpectedDividerWidth))
-        } |
+        }) |
         Sort-Object { (Get-AbsolutePosition $_ $Root)[1] } -Descending |
         Select-Object -First 1
     if ($null -eq $divider) {
@@ -733,13 +782,13 @@ function Assert-TrendLegendSpacing {
     )
     $legendItems = @()
     foreach ($definition in $legendDefinitions) {
-        $line = $children | Where-Object {
+        $line = $children.Where({
             $path = Get-PathNode $_
             $null -ne $path -and
             $path.GetAttribute('stroke') -eq $definition.Stroke -and
             $path.GetAttribute('d') -eq 'M 0 0 L 28.08 0'
-        } | Select-Object -First 1
-        $text = $children | Where-Object { (Get-TextLabel $_) -eq $definition.Label } | Select-Object -First 1
+        }) | Select-Object -First 1
+        $text = $children.Where({ (Get-TextLabel $_) -eq $definition.Label }) | Select-Object -First 1
         if ($null -eq $line -or $null -eq $text) {
             Add-CheckError "02-trend.svg legend item is missing for $($definition.Label)"
             continue
@@ -764,8 +813,7 @@ function Assert-TrendRows {
 
     $children = Get-ElementChildren $Main
     Assert-TrendLegendSpacing $Main $Root
-    $note = $children |
-        Where-Object { (Get-TextLabel $_) -match '^口径：' } |
+    $note = $children.Where({ (Get-TextLabel $_) -match '^口径：' }) |
         Select-Object -First 1
     if ($null -eq $note) {
         Add-CheckError '02-trend.svg note is missing for row check'
@@ -778,25 +826,23 @@ function Assert-TrendRows {
     }
 
     $notePosition = Get-AbsolutePosition $note $Root
-    $noteDivider = $children |
-        Where-Object {
+    $noteDivider = $children.Where({
             $path = Get-PathNode $_
             $position = Get-AbsolutePosition $_ $Root
             $null -ne $path -and
             $position[1] -lt $notePosition[1] -and
             $path.GetAttribute('d') -eq 'M 0 0 L 1468.8 0'
-        } |
+        }) |
         Sort-Object { (Get-AbsolutePosition $_ $Root)[1] } -Descending |
         Select-Object -First 1
-    $plotBottom = $children |
-        Where-Object {
+    $plotBottom = $children.Where({
             $path = Get-PathNode $_
             $position = Get-AbsolutePosition $_ $Root
             $null -ne $path -and
             $null -ne $noteDivider -and
             $position[1] -lt (Get-AbsolutePosition $noteDivider $Root)[1] -and
             $path.GetAttribute('d') -eq 'M 0 0 L 1296 0'
-        } |
+        }) |
         Sort-Object { (Get-AbsolutePosition $_ $Root)[1] } -Descending |
         Select-Object -First 1
     if ($null -eq $noteDivider -or $null -eq $plotBottom) {
@@ -805,17 +851,16 @@ function Assert-TrendRows {
     }
 
     $dateLabels = @(
-        $children |
-            Where-Object { (Get-TextLabel $_) -match '^(?:\d{4}/)?\d{2}/\d{2}$' } |
+        $children.Where({ (Get-TextLabel $_) -match '^(?:\d{4}/)?\d{2}/\d{2}$' }) |
             Sort-Object { (Get-AbsolutePosition $_ $Root)[0] }
     )
     $endpointLabels = @(
-        $children | Where-Object {
+        $children.Where({
             $label = Get-TextLabel $_
             $label -match '^下载侧T3 \d' -or
             $label -match '^收入侧US\+T1 \d' -or
             $label -match '^收入数据覆盖率\d'
-        }
+        })
     )
     if ($dateLabels.Count -eq 0 -or $endpointLabels.Count -ne 3) {
         Add-CheckError '02-trend.svg date or endpoint labels are missing'
@@ -849,7 +894,7 @@ function Assert-TrendRows {
     )
     $endpointCenter = $null
     for ($index = 0; $index -lt $endpointPatterns.Count; $index++) {
-        $label = $endpointLabels | Where-Object { (Get-TextLabel $_) -match $endpointPatterns[$index] } | Select-Object -First 1
+        $label = $endpointLabels.Where({ (Get-TextLabel $_) -match $endpointPatterns[$index] }) | Select-Object -First 1
         if ($null -eq $label) {
             Add-CheckError "02-trend endpoint row $($index + 1) is missing"
             continue
@@ -866,8 +911,7 @@ function Assert-TrendRows {
         }
     }
 
-    $downloadEndpoint = $endpointLabels |
-        Where-Object { (Get-TextLabel $_) -match '^下载侧T3 \d' } |
+    $downloadEndpoint = $endpointLabels.Where({ (Get-TextLabel $_) -match '^下载侧T3 \d' }) |
         Select-Object -First 1
     $endpointFontSize = [double]::Parse(
         (Get-TextNode $downloadEndpoint).GetAttribute('font-size'),
@@ -887,7 +931,7 @@ function Assert-CategoryRows {
     )
 
     $children = Get-ElementChildren $Main
-    $legend = $children | Where-Object { (Get-TextLabel $_) -eq '下载T2+T3收入US+T1' } | Select-Object -First 1
+    $legend = $children.Where({ (Get-TextLabel $_) -eq '下载T2+T3收入US+T1' }) | Select-Object -First 1
     if ($null -eq $legend) {
         Add-CheckError '03-category.svg legend is missing'
     }
@@ -905,17 +949,17 @@ function Assert-CategoryRows {
             Assert-LegendLayout $legendItems ($mainPosition[0] + [double]$contract.category.legendCenterX) '03-category.svg legend'
         }
     }
-    $bars = @($children | Where-Object {
-        $rect = $_.SelectSingleNode("./*[local-name()='rect']")
+    $bars = @($children.Where({
+        $rect = (Get-ChildShape $_ 'rect')
         $null -ne $rect -and $rect.GetAttribute('height') -eq '18.9' -and $rect.GetAttribute('fill') -in @('#3867b9', '#93c5fd')
-    } | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
+    }) | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
     if ($bars.Count -ne 14) {
         Add-CheckError "03-category.svg does not contain 14 category bars"
         return
     }
 
     $expectedAxisWidth = [string]::Format($culture, '{0:0.####}', [double]$contract.category.barWidthAt100)
-    $boundaries = @($children | Where-Object {
+    $boundaries = @($children.Where({
         $path = Get-PathNode $_
         $position = Get-AbsolutePosition $_ $Root
         $null -ne $path -and
@@ -923,7 +967,7 @@ function Assert-CategoryRows {
         $path.GetAttribute('d') -match "^M 0 0 L (?:1491|$([regex]::Escape($expectedAxisWidth))) 0$" -and
         $position[1] -ge 300 -and
         $position[1] -lt 850
-    } | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
+    }) | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
     if ($boundaries.Count -ne 8) {
         Add-CheckError "03-category.svg does not contain eight row boundaries"
         return
@@ -939,7 +983,7 @@ function Assert-CategoryRows {
         Assert-Approx $height $rowHeights[0] '03-category equal row height'
     }
 
-    $bottomBoundary = $children | Where-Object { $_.GetAttribute('id') -eq 'category-bottom-boundary' } | Select-Object -First 1
+    $bottomBoundary = $children.Where({ $_.GetAttribute('id') -eq 'category-bottom-boundary' }) | Select-Object -First 1
     if ($null -eq $bottomBoundary) {
         Add-CheckError '03-category bottom boundary is missing'
     }
@@ -952,7 +996,7 @@ function Assert-CategoryRows {
     $expectedCategoryX = $mainPosition[0] + [double]$contract.category.categoryCenterX
     $expectedCoverageX = $mainPosition[0] + [double]$contract.category.coverageCenterX
 
-    foreach ($node in @($children | Where-Object { $categoryLabels -contains (Get-TextLabel $_) })) {
+    foreach ($node in @($children.Where({ $categoryLabels -contains (Get-TextLabel $_) }))) {
         $position = Get-AbsolutePosition $node $Root
         Assert-Approx $position[0] $expectedCategoryX '03-category category column center'
         $text = Get-TextNode $node
@@ -962,8 +1006,7 @@ function Assert-CategoryRows {
     }
 
     $categoryNodes = @(
-        $children |
-            Where-Object { $categoryLabels -contains (Get-TextLabel $_) -and (Get-TextLabel $_) -ne '品类' } |
+        $children.Where({ $categoryLabels -contains (Get-TextLabel $_) -and (Get-TextLabel $_) -ne '品类' }) |
             Sort-Object { (Get-AbsolutePosition $_ $Root)[1] }
     )
     for ($index = 0; $index -lt $categoryNodes.Count; $index++) {
@@ -971,14 +1014,14 @@ function Assert-CategoryRows {
         Assert-Approx (Get-AbsolutePosition $categoryNodes[$index] $Root)[1] $expectedY '03-category category row center'
     }
 
-    $coverageNodes = @($children | Where-Object {
+    $coverageNodes = @($children.Where({
         $label = Get-TextLabel $_
         $position = Get-AbsolutePosition $_ $Root
         $label -match '^\d+(?:\.\d+)?%$' -and
         [math]::Abs($position[0] - $expectedCoverageX) -lt 1 -and
         $position[1] -gt 300 -and
         $position[1] -lt 800
-    })
+    }))
     if ($coverageNodes.Count -ne 7) {
         Add-CheckError '03-category coverage values are missing'
     }
@@ -995,7 +1038,7 @@ function Assert-CategoryRows {
         Assert-Approx (Get-AbsolutePosition $coverageNodes[$index] $Root)[1] $expectedY '03-category coverage row center'
     }
 
-    $coverageHeader = $children | Where-Object { (Get-TextLabel $_) -eq '收入覆盖率' } | Select-Object -First 1
+    $coverageHeader = $children.Where({ (Get-TextLabel $_) -eq '收入覆盖率' }) | Select-Object -First 1
     if ($null -eq $coverageHeader) {
         Add-CheckError '03-category coverage header is missing'
     }
@@ -1019,11 +1062,11 @@ function Assert-RegionRows {
         @{ Fill = '#2f67e8'; Label = '下载侧' },
         @{ Fill = '#f05a00'; Label = '收入侧' }
     )) {
-        $marker = $children | Where-Object {
+        $marker = $children.Where({
             $shape = $_.SelectSingleNode('./*[local-name()="ellipse" or local-name()="circle"]')
             $null -ne $shape -and $shape.GetAttribute('fill') -eq $definition.Fill
-        } | Select-Object -First 1
-        $text = $children | Where-Object { (Get-TextLabel $_) -eq $definition.Label } | Select-Object -First 1
+        }) | Select-Object -First 1
+        $text = $children.Where({ (Get-TextLabel $_) -eq $definition.Label }) | Select-Object -First 1
         if ($null -eq $marker -or $null -eq $text) {
             Add-CheckError "05-regions.svg legend item is missing for $($definition.Label)"
             continue
@@ -1034,14 +1077,14 @@ function Assert-RegionRows {
         $mainPosition = Get-AbsolutePosition $Main $Root
         Assert-LegendLayout $legendItems ($mainPosition[0] + [double]$contract.regions.legendCenterX) '05-regions.svg legend'
     }
-    $downloadBars = @($children | Where-Object {
-        $rect = $_.SelectSingleNode("./*[local-name()='rect']")
+    $downloadBars = @($children.Where({
+        $rect = (Get-ChildShape $_ 'rect')
         $null -ne $rect -and $rect.GetAttribute('fill') -eq '#2f67e8' -and $rect.GetAttribute('height') -eq '48.4'
-    } | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
-    $incomeBars = @($children | Where-Object {
-        $rect = $_.SelectSingleNode("./*[local-name()='rect']")
+    }) | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
+    $incomeBars = @($children.Where({
+        $rect = (Get-ChildShape $_ 'rect')
         $null -ne $rect -and $rect.GetAttribute('fill') -eq '#f05a00' -and $rect.GetAttribute('height') -eq '48.4'
-    } | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
+    }) | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
     if ($downloadBars.Count -ne 4 -or $incomeBars.Count -ne 4) {
         Add-CheckError '05-regions.svg does not contain four bars per side'
         return
@@ -1050,7 +1093,7 @@ function Assert-RegionRows {
     $centers = @()
     foreach ($bar in $downloadBars) {
         $position = Get-AbsolutePosition $bar $Root
-        $rect = $bar.SelectSingleNode("./*[local-name()='rect']")
+        $rect = (Get-ChildShape $bar 'rect')
         $centers += $position[1] + ([double]$rect.GetAttribute('height') / 2)
     }
     $step = ($centers[-1] - $centers[0]) / 3
@@ -1058,7 +1101,7 @@ function Assert-RegionRows {
         Assert-Approx ($centers[$index] - $centers[$index - 1]) $step '05-regions equal row spacing'
     }
 
-    $noteDivider = $children | Where-Object { $_.GetAttribute('id') -eq 'region-note-divider' } | Select-Object -First 1
+    $noteDivider = $children.Where({ $_.GetAttribute('id') -eq 'region-note-divider' }) | Select-Object -First 1
     if ($null -eq $noteDivider) {
         Add-CheckError '05-regions note divider is missing'
     }
@@ -1067,7 +1110,7 @@ function Assert-RegionRows {
         Assert-Approx ($centers[-1] + ($step / 2)) $dividerY '05-regions last row to note divider alignment'
     }
 
-    foreach ($node in @($children | Where-Object { (Get-TextLabel $_) -in @('US', 'IN', '拉美', '东南亚') })) {
+    foreach ($node in @($children.Where({ (Get-TextLabel $_) -in @('US', 'IN', '拉美', '东南亚') }))) {
         $text = Get-TextNode $node
         if ($text.GetAttribute('text-anchor') -ne 'middle' -or $text.GetAttribute('dominant-baseline') -ne 'middle') {
             Add-CheckError '05-regions names are not centered'
@@ -1075,25 +1118,25 @@ function Assert-RegionRows {
         Assert-Approx (Get-AbsolutePosition $node $Root)[0] ((Get-AbsolutePosition $Main $Root)[0] + 770) '05-regions name column center'
     }
 
-    $downloadLabels = @($children | Where-Object {
+    $downloadLabels = @($children.Where({
         $text = Get-TextNode $_
         (Get-TextLabel $_) -match '^\d+(?:\.\d+)?%$' -and
         $null -ne $text -and ($text.GetAttribute('fill') -eq '#ffffff' -or $_.GetAttribute('data-amda-region-value') -in @('download', 'income')) -and
         (Get-AbsolutePosition $_ $Root)[0] -lt ((Get-AbsolutePosition $Main $Root)[0] + 800)
-    } | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
-    $incomeLabels = @($children | Where-Object {
+    }) | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
+    $incomeLabels = @($children.Where({
         $text = Get-TextNode $_
         (Get-TextLabel $_) -match '^\d+(?:\.\d+)?%$' -and
         $null -ne $text -and ($text.GetAttribute('fill') -eq '#ffffff' -or $_.GetAttribute('data-amda-region-value') -in @('download', 'income')) -and
         (Get-AbsolutePosition $_ $Root)[0] -ge ((Get-AbsolutePosition $Main $Root)[0] + 800)
-    } | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
+    }) | Sort-Object { (Get-AbsolutePosition $_ $Root)[1] })
     if ($downloadLabels.Count -ne 4 -or $incomeLabels.Count -ne 4) {
         Add-CheckError '05-regions must contain four value labels per side'
         return
     }
     for ($index = 0; $index -lt 4; $index++) {
         foreach ($pair in @(@{ Bar = $downloadBars[$index]; Label = $downloadLabels[$index]; Left = $true }, @{ Bar = $incomeBars[$index]; Label = $incomeLabels[$index]; Left = $false })) {
-            $rect = $pair.Bar.SelectSingleNode('./*[local-name()="rect"]')
+            $rect = (Get-ChildShape $pair.Bar 'rect')
             $width = [double]$rect.GetAttribute('width')
             $barPosition = Get-AbsolutePosition $pair.Bar $Root
             $labelPosition = Get-AbsolutePosition $pair.Label $Root
@@ -1125,6 +1168,11 @@ foreach ($fileName in $expectedFiles) {
         continue
     }
 
+    $childrenCache.Clear()
+    $positionCache.Clear()
+    $textCache.Clear()
+    $labelCache.Clear()
+    $shapeCache.Clear()
     [xml]$svg = Get-Content -LiteralPath $path -Raw -Encoding UTF8
     $root = $svg.DocumentElement
     if ($root.GetAttribute('width') -ne '1640' -or $root.GetAttribute('height') -ne '1020' -or $root.GetAttribute('viewBox') -ne '-20 -20 1640 1020') {

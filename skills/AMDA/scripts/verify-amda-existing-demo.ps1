@@ -32,6 +32,74 @@ function Write-Utf8Text([string]$PathValue, [string]$Content) {
     [System.IO.File]::WriteAllText($PathValue, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
+$script:QueuedValidators = $null
+
+function Invoke-PendingValidators {
+    if ($null -eq $script:QueuedValidators -or $script:QueuedValidators.Count -eq 0) { return }
+    $queue = $script:QueuedValidators
+    $script:QueuedValidators = $null
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    $maxParallel = 6
+    $active = [System.Collections.Generic.List[object]]::new()
+    $next = 0
+    try {
+        while ($next -lt $queue.Count -or $active.Count -gt 0) {
+            while ($next -lt $queue.Count -and $active.Count -lt $maxParallel) {
+                $job = $queue[$next++]
+                $psi = [System.Diagnostics.ProcessStartInfo]::new()
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.StandardOutputEncoding = $utf8
+                $psi.StandardErrorEncoding = $utf8
+                if ($job.Kind -eq 'pwsh') {
+                    $psi.FileName = $PowerShellPath
+                    foreach ($a in @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $job.ScriptPath)) { [void]$psi.ArgumentList.Add([string]$a) }
+                } else {
+                    $psi.FileName = $PythonPath
+                    $psi.Environment['PYTHONIOENCODING'] = 'utf-8'
+                    $psi.Environment['PYTHONDONTWRITEBYTECODE'] = '1'
+                    [void]$psi.ArgumentList.Add([string]$job.ScriptPath)
+                }
+                foreach ($a in @($job.ArgumentList)) { [void]$psi.ArgumentList.Add([string]$a) }
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                $job.Process = $proc
+                $job.OutTask = $proc.StandardOutput.ReadToEndAsync()
+                $job.ErrTask = $proc.StandardError.ReadToEndAsync()
+                [void]$active.Add($job)
+            }
+            for ($idx = $active.Count - 1; $idx -ge 0; $idx--) {
+                $job = $active[$idx]
+                if (-not $job.Process.HasExited) { continue }
+                $job.Process.WaitForExit()
+                $job.ExitCode = $job.Process.ExitCode
+                $stdout = $job.OutTask.GetAwaiter().GetResult()
+                $stderr = $job.ErrTask.GetAwaiter().GetResult()
+                $job.Text = if ($stderr) { $stdout + [Environment]::NewLine + $stderr } else { $stdout }
+                $job.Process.Dispose()
+                $job.Process = $null
+                $active.RemoveAt($idx)
+            }
+            if ($active.Count -gt 0) { Start-Sleep -Milliseconds 10 }
+        }
+        foreach ($job in $queue) {
+            $markerMatched = @($job.PassMarker | Where-Object { $job.Text -match [regex]::Escape($_) }).Count -gt 0
+            if ($job.ExitCode -ne 0 -or -not $markerMatched) {
+                throw "$($job.Name) validator failed"
+            }
+            Write-Output "$($job.Name): PASS"
+        }
+    } finally {
+        foreach ($job in $queue) {
+            if ($null -ne $job.Process) {
+                try { if (-not $job.Process.HasExited) { $job.Process.Kill($true) }; $job.Process.WaitForExit() } catch {}
+                $job.Process.Dispose()
+            }
+        }
+    }
+}
+
 function Invoke-PowerShellValidator {
     param(
         [string]$Name,
@@ -40,6 +108,13 @@ function Invoke-PowerShellValidator {
         [string]$PassMarker
     )
 
+    if ($null -ne $script:QueuedValidators) {
+        [void]$script:QueuedValidators.Add([pscustomobject]@{
+            Kind = 'pwsh'; Name = $Name; ScriptPath = $ScriptPath; ArgumentList = @($ArgumentList); PassMarker = @($PassMarker);
+            Process = $null; OutTask = $null; ErrTask = $null; ExitCode = -1; Text = ''
+        })
+        return
+    }
     $lines = & $PowerShellPath -NoProfile -ExecutionPolicy Bypass -File $ScriptPath @ArgumentList 2>&1
     $exitCode = $LASTEXITCODE
     $text = (@($lines | ForEach-Object { [string]$_ }) -join [Environment]::NewLine)
@@ -57,6 +132,13 @@ function Invoke-PythonValidator {
         [string[]]$PassMarker
     )
 
+    if ($null -ne $script:QueuedValidators) {
+        [void]$script:QueuedValidators.Add([pscustomobject]@{
+            Kind = 'python'; Name = $Name; ScriptPath = $ScriptPath; ArgumentList = @($ArgumentList); PassMarker = @($PassMarker);
+            Process = $null; OutTask = $null; ErrTask = $null; ExitCode = -1; Text = ''
+        })
+        return
+    }
     $lines = & $PythonPath $ScriptPath @ArgumentList 2>&1
     $exitCode = $LASTEXITCODE
     $text = (@($lines | ForEach-Object { [string]$_ }) -join [Environment]::NewLine)
@@ -146,6 +228,7 @@ $registry = Get-Content -LiteralPath $RegistryFile -Raw -Encoding UTF8 | Convert
 $readbackText = Invoke-LarkJsonReadback ([string]$registry.url)
 Write-Utf8Text $DemoReadback $readbackText
 
+$script:QueuedValidators = [System.Collections.Generic.List[object]]::new()
 Invoke-PowerShellValidator -Name 'report-data' `
     -ScriptPath (Join-Path $PSScriptRoot 'verify-report-data.ps1') `
     -ArgumentList @('-Data', $ReportData) `
@@ -192,6 +275,7 @@ if ($null -ne $analysisPayload.metadata -and $null -ne $analysisPayload.metadata
         -ArgumentList @('--analysis', $Analysis, '--document', $DemoReadback) `
         -PassMarker 'REPORT_CATEGORY_DISCLOSURE: PASS'
 }
+Invoke-PendingValidators
 
 $readback = $readbackText | ConvertFrom-Json
 [xml]$xml = '<root>' + [string]$readback.data.document.content + '</root>'
@@ -199,17 +283,45 @@ $whiteboards = @($xml.root.SelectNodes('./whiteboard'))
 if ($whiteboards.Count -ne 5) { throw "Expected 5 whiteboards, got $($whiteboards.Count)" }
 
 New-Item -ItemType Directory -Path $PreviewAbsoluteDir -Force | Out-Null
-Add-Type -AssemblyName System.Drawing
-$previewRows = [System.Collections.Generic.List[object]]::new()
-for ($index = 0; $index -lt $whiteboards.Count; $index++) {
+$boardSpecs = for ($index = 0; $index -lt $whiteboards.Count; $index++) {
     $token = [string]$whiteboards[$index].GetAttribute('token')
     if ([string]::IsNullOrWhiteSpace($token)) { throw "Whiteboard $($index + 1) token is missing" }
     $relativeFile = '{0}\{1:D2}.png' -f $PreviewRelativeDir, ($index + 1)
-    $absoluteFile = Join-Path $AmdaProjectDir $relativeFile
-    Export-WhiteboardPreview -WhiteboardToken $token -RelativePath $relativeFile
+    [pscustomobject]@{ Index = ($index + 1); Token = $token; RelativePath = $relativeFile; AbsolutePath = (Join-Path $AmdaProjectDir $relativeFile) }
+}
+$exportErrors = @($boardSpecs | ForEach-Object -ThrottleLimit 3 -Parallel {
+    $spec = $_
+    $amdaDir = $using:AmdaProjectDir
+    $savedUpdateNotifier = $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER
+    $savedSkillsNotifier = $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER
+    Push-Location -LiteralPath $amdaDir
+    try {
+        $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER = '1'
+        $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = '1'
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            & lark-cli whiteboard +query --as user --whiteboard-token $spec.Token --output_as image --output $spec.RelativePath --overwrite *> $null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $spec.AbsolutePath -PathType Leaf)) {
+                return $null
+            }
+            if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+        }
+        return "Whiteboard preview $($spec.Index) export failed after 3 attempts"
+    } finally {
+        Pop-Location
+        if ($null -ne $savedUpdateNotifier) { $env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER = $savedUpdateNotifier }
+        else { Remove-Item Env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER -ErrorAction SilentlyContinue }
+        if ($null -ne $savedSkillsNotifier) { $env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER = $savedSkillsNotifier }
+        else { Remove-Item Env:LARKSUITE_CLI_NO_SKILLS_NOTIFIER -ErrorAction SilentlyContinue }
+    }
+} | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if ($exportErrors.Count -gt 0) { throw ($exportErrors -join '; ') }
 
+Add-Type -AssemblyName System.Drawing
+$previewRows = [System.Collections.Generic.List[object]]::new()
+foreach ($spec in $boardSpecs) {
+    $absoluteFile = $spec.AbsolutePath
     $item = Get-Item -LiteralPath $absoluteFile
-    if ($item.Length -lt 1000) { throw "Whiteboard preview $($index + 1) is unexpectedly small" }
+    if ($item.Length -lt 1000) { throw "Whiteboard preview $($spec.Index) is unexpectedly small" }
     $bytes = [System.IO.File]::ReadAllBytes($absoluteFile)
     $encoding = if ($bytes.Length -ge 8 -and $bytes[0] -eq 137 -and $bytes[1] -eq 80 -and $bytes[2] -eq 78 -and $bytes[3] -eq 71) {
         'PNG'
@@ -218,16 +330,16 @@ for ($index = 0; $index -lt $whiteboards.Count; $index++) {
         'JPEG'
     }
     else {
-        throw "Whiteboard preview $($index + 1) is not a supported JPEG or PNG"
+        throw "Whiteboard preview $($spec.Index) is not a supported JPEG or PNG"
     }
 
     $image = [System.Drawing.Image]::FromFile($absoluteFile)
     try {
         if ($image.Width -lt 100 -or $image.Height -lt 100) {
-            throw "Whiteboard preview $($index + 1) dimensions are unexpectedly small"
+            throw "Whiteboard preview $($spec.Index) dimensions are unexpectedly small"
         }
         [void]$previewRows.Add([pscustomobject]@{
-            index = $index + 1
+            index = $spec.Index
             file = [System.IO.Path]::GetFileName($absoluteFile)
             encoding = $encoding
             bytes = $item.Length

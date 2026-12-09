@@ -4,6 +4,7 @@ $trigger = Join-Path $PSScriptRoot 'run_amda_after_amdc.ps1'
 $fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('amda-audit-' + [guid]::NewGuid().ToString('N'))
 $fixtureRoot = [IO.Path]::GetFullPath($fixtureRoot)
 $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$previousLocalAppData = $env:LOCALAPPDATA
 $previousAppData = $env:APPDATA
 $parseTokens=$null
 $parseErrors=$null
@@ -55,12 +56,18 @@ try {
     $amda = Join-Path $fixtureRoot 'AMDA'
     $triggers = Join-Path $amdc 'logs/amda-triggers'
     $forbiddenMarker = Join-Path $fixtureRoot 'forbidden-side-effect.txt'
+    $fakeLocalAppData = Join-Path $fixtureRoot 'localappdata'
     $fakeAppData = Join-Path $fixtureRoot 'appdata'
-    New-Item -ItemType Directory -Force -Path $triggers, (Join-Path $amda 'scripts'), (Join-Path $amdc 'scripts'), (Join-Path $fakeAppData 'npm') | Out-Null
+    New-Item -ItemType Directory -Force -Path $triggers, (Join-Path $amda 'scripts'), (Join-Path $amdc 'scripts'), (Join-Path $fakeLocalAppData 'agy\bin'), (Join-Path $fakeLocalAppData 'omp'), (Join-Path $fakeAppData 'npm') | Out-Null
     ('@echo forbidden worker>>"' + $forbiddenMarker + '"' + [Environment]::NewLine + '@exit /b 99') |
-        Set-Content -LiteralPath (Join-Path $fakeAppData 'npm/codex.cmd') -Encoding ascii
-    "require('fs').writeFileSync(process.env.APPDATA + '/../forbidden-side-effect.txt', 'notify'); process.exit(99);" |
+        Set-Content -LiteralPath (Join-Path $fakeLocalAppData 'agy\bin\agy.cmd') -Encoding ascii
+    ('@echo forbidden worker>>"' + $forbiddenMarker + '"' + [Environment]::NewLine + '@exit /b 99') |
+        Set-Content -LiteralPath (Join-Path $fakeLocalAppData 'omp\omp.cmd') -Encoding ascii
+    ('@echo forbidden worker>>"' + $forbiddenMarker + '"' + [Environment]::NewLine + '@exit /b 99') |
+        Set-Content -LiteralPath (Join-Path $fakeAppData 'npm\codex.cmd') -Encoding ascii
+    "require('fs').writeFileSync(process.env.LOCALAPPDATA + '/../forbidden-side-effect.txt', 'notify'); process.exit(99);" |
         Set-Content -LiteralPath (Join-Path $amdc 'scripts/notify.js') -Encoding utf8
+    $env:LOCALAPPDATA = $fakeLocalAppData
     $env:APPDATA = $fakeAppData
     '{}' | Set-Content -LiteralPath (Join-Path $amdc 'amdc-config.json') -Encoding utf8
     '# Target verification is covered by the mocked auditor in this fixture.' |
@@ -184,6 +191,7 @@ if ($PSBoundParameters.ContainsKey('FormalDocumentUrl') -or $PSBoundParameters.C
     }
     'AMDA_VERIFICATION_ONLY: PASS (Demo audit, published-result audit, modes, target, markers, evidence, duplicate bypass, no worker/notifications)'
 } finally {
+    $env:LOCALAPPDATA = $previousLocalAppData
     $env:APPDATA = $previousAppData
     if ($fixtureRoot.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase) -and (Split-Path $fixtureRoot -Leaf) -like 'amda-audit-*') {
         Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
